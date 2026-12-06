@@ -47,7 +47,7 @@ use super::choices::{
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
 use super::profile_dialog;
 use super::{
-    BUSY, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, detected_gpus, fmt_num, home,
+    BUSY, CANCELLED_CODE, CacheHealth, Job, Progress, QUICK_RESTARTS, RESTARTS_STOPPED_CODE, TITLE, cancel, detected_gpus, fmt_num, home,
     keep, kept, load_save_profiles, probe_cache, selected_gpu, start, wide,
 };
 use crate::support::adapters::{AdapterInfo, GpuVendor};
@@ -5677,6 +5677,21 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             match code {
                 0 => status(window, if play { "The game has ended." } else { "Done." }),
                 CANCELLED_CODE => status(window, "Cancelled."),
+                RESTARTS_STOPPED_CODE => {
+                    status(
+                        window,
+                        &format!("The game asked to restart {QUICK_RESTARTS} times in a row; not started again."),
+                    );
+                    let log = home().map(|h| h.join("logs").join("launcher-output.txt"));
+                    say(
+                        window,
+                        &format!(
+                            "The game asked to start again {QUICK_RESTARTS} times, each within seconds of starting; it was not started again. \
+                             Its log: {}",
+                            log.map_or_else(|_| "launcher-output.txt".to_owned(), |p| p.display().to_string())
+                        ),
+                    );
+                }
                 u32::MAX => status(window, "Not started."),
                 _ => status(
                     window,

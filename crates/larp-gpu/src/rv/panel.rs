@@ -22,9 +22,11 @@ struct Panel {
     painter: Option<Painter>,
     failed: bool,
     primitives: Vec<ClippedPrimitive>,
-    /// The target size the drawer was last laid out for ([`draw`]'s
-    /// `again` paints that layout).
-    laid_for: Option<(u32, u32)>,
+    /// The target size the drawer was last laid out for, and whether the F1
+    /// menu was open then (else larp's panels only): [`draw`]'s `again`
+    /// paints that layout only for the same. Cleared when nothing is shown,
+    /// so a reopened drawer never paints an old layout first.
+    laid_for: Option<(u32, u32, bool)>,
     menu: MenuState,
     actions: Vec<Action>,
     stats: Stats,
@@ -126,6 +128,10 @@ pub(crate) fn draw(
 ) -> Option<Vec<ID3D12Resource>> {
     let menu = super::menu_open();
     if !menu && !super::larp_panels::shown() {
+        if let Some(p) = PANEL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            p.primitives.clear();
+            p.laid_for = None;
+        }
         return None;
     }
     let mut guard = PANEL.lock().unwrap_or_else(|e| e.into_inner());
@@ -155,7 +161,7 @@ pub(crate) fn draw(
         }
     }
     let pixels_per_point = super::pixels_per_point(height, super::scale());
-    if again && p.laid_for == Some((width, height)) && !p.primitives.is_empty() {
+    if again && p.laid_for == Some((width, height, menu)) && !p.primitives.is_empty() {
         let painter = p.painter.as_mut()?;
         let mut rec = Rec { list, kept: Vec::new() };
         // SAFETY: an open list; the target is in `held` and goes back to it.
@@ -169,7 +175,7 @@ pub(crate) fn draw(
         unsafe { list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, held)]) };
         return Some(rec.kept);
     }
-    p.laid_for = Some((width, height));
+    p.laid_for = Some((width, height, menu));
     let ctx = p.ctx.get_or_insert_with(|| {
         let ctx = egui::Context::default();
         ui::apply_style(&ctx);

@@ -43,6 +43,10 @@ pub(super) const LAUNCHER_CLASS: &str = "ReVIctoryLauncher";
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\ReVIctoryLauncherSingleInstance";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CANCELLED_CODE: u32 = 0xC000_013A;
+/// The code of a Play job the restart guard stopped ([`QUICK_RESTARTS`]):
+/// the window says so, where an error showed "Not started.". (Not a code
+/// a process ends with: a customer bit set, facility 0x5EB.)
+const RESTARTS_STOPPED_CODE: u32 = 0xE5EB_0001;
 static BUSY: AtomicBool = AtomicBool::new(false);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -617,11 +621,8 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
             }
             quick = if began.elapsed() < std::time::Duration::from_secs(20) { quick + 1 } else { 0 };
             if quick >= QUICK_RESTARTS {
-                anyhow::bail!(
-                    "The game asked to start again {QUICK_RESTARTS} times, each within seconds of starting; it was not started again. \
-                     Its log: {}",
-                    log_path.display()
-                );
+                // The window says why when it is back (`window.rs`, `DONE`).
+                return Ok(RESTARTS_STOPPED_CODE);
             }
             next = Some(kept());
         }
