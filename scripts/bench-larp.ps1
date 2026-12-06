@@ -5,8 +5,9 @@
 #   scripts\bench-larp.ps1 -Program <exe> -Label <name> [-Game D:\game\game_scarlett_master.exe]
 #                          [-Measure 120] [-More @{ LARP_X = '1' }] [-Out <folder>]
 #
-# The run: the program starts the game (Series X, 60 fps cap, the game's own upscaler, no frame
-# generation, trainer off); the script presses A every 3 s (through the title screen and its menu into
+# The run: the program starts the game (Series X, 60 fps cap, no frame generation, trainer off; no
+# upscaler set, so larp's default: FSR 4.1.2 at Performance, unless -More sets LARP_UPSCALER and
+# LARP_UPSCALER_SCALE); the script presses A every 3 s (through the title screen and its menu into
 # the story) and turns the camera slowly all along (the world streams in as the view turns). Once the
 # log says the world's render phases are built, it waits 20 s (the world's first frames), then measures
 # `-Measure` seconds of frames, then ends the process tree it started. Results go to

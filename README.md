@@ -101,6 +101,10 @@ RX 7900 XTX, Ryzen 7 9800X3D. Series X, 60 fps cap, ray tracing on, frame genera
 cache, a scripted route sprinting into the story while the camera turns. Lows are the average of the
 slowest 1% and 0.1% of frames. Full tables: [docs/bench-2026-12-06.md](docs/bench-2026-12-06.md).
 
+Upscaler: **FSR 4.1.2 at Performance**, rendering 1920x1088 for a 3840x2160 output. That's larp's
+default when no upscaler is set, in every build compared here. The launcher's own default (the game's
+upscaler) and FSR 3.1 weren't used in these runs.
+
 | Build | Avg fps | 1% low | 0.1% low | Longest frame | Frames > 100 ms |
 |---|---:|---:|---:|---:|---:|
 | larp v1.1.6-amd (2 runs) | 38.2 / 40.1 | 6.1 / 3.7 | 1.4 / 0.7 | 1524 / 2860 ms | 22 / 21 |
