@@ -7,3 +7,4 @@ pub mod agility;
 pub mod profiles;
 pub mod resolution;
 pub mod restart;
+pub mod xboxsave;

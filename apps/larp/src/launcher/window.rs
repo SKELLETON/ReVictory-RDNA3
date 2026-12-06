@@ -246,6 +246,7 @@ enum What {
     KeyboardDriving,
     ResetKeys,
     // Profiles tab
+    ImportXbox,
     SavesFolder,
     SavesDefault,
     ProfileNew,
@@ -386,7 +387,7 @@ fn key_cell_at(s: &State, x: i32, y: i32) -> Option<usize> {
     })
 }
 
-const WIDGETS: [Widget; 68] = [
+const WIDGETS: [Widget; 69] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget {
         what: What::TabPlay,
@@ -852,6 +853,13 @@ const WIDGETS: [Widget; 68] = [
         "Deletes translated shaders, compiled pipelines and cached images. Saves, settings and profiles stay; the next launch rebuilds them.",
     ),
     // --- Profiles tab ---
+    button(
+        What::ImportXbox,
+        Scope::Tab(Tab::Profiles),
+        "IMPORT XBOX SAVE",
+        [480, 68, 148, 34],
+        "Imports saves copied off an Xbox (a save tool's export: its .zip, or the container-index.json in its folder) into the active save profile. Its current saves are backed up first.",
+    ),
     button(
         What::SavesFolder,
         Scope::Tab(Tab::Profiles),
@@ -1396,7 +1404,7 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
         What::HwRt => c.ray_tracing,
         What::Threads => c.fast,
         What::GpuSelect => !BUSY.load(Ordering::Acquire),
-        What::HomeProfile | What::ProfileNew | What::ProfileDuplicate => {
+        What::HomeProfile | What::ProfileNew | What::ProfileDuplicate | What::ImportXbox => {
             !BUSY.load(Ordering::Acquire)
         }
         What::ProfileRename | What::ProfileDelete => {
@@ -3566,7 +3574,7 @@ fn draw_profiles(c: &Canvas, s: &State) {
     c.text("SAVE PROFILES", [76, 66, 360, 22], 13, 700, ACCENT, LINE);
     c.text(
         "Isolated save folders for separate runs or testing \u{00b7} also switchable in-game via Account Picker (Y)",
-        [76, 90, 550, 18],
+        [76, 90, 396, 18],
         12,
         400,
         DIM,
@@ -4704,6 +4712,84 @@ fn delete_save_profile(window: HWND) {
     }
 }
 
+/// Profiles → IMPORT XBOX SAVE: a save tool's export of the game's saves
+/// copied off an Xbox (`crate::support::xboxsave`), a `.zip` or its folder's
+/// `container-index.json`, into the active save profile: its saves are
+/// backed up first, and each container goes in as a new version.
+fn import_xbox_save(window: HWND) {
+    use crate::support::xboxsave;
+    let Some(title_dir) = require_title_data_dir(window) else {
+        return;
+    };
+    let mut file = vec![0u16; 1024];
+    let filter = wide(&format!(
+        "{} (*.zip, container-index.json)\0*.zip;container-index.json\0",
+        i18n::tr("Xbox save export")
+    ));
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: window,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // SAFETY: a filled description whose buffers outlive the call.
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        return;
+    }
+    let n = file.iter().position(|&c| c == 0).unwrap_or(0);
+    let picked = PathBuf::from(String::from_utf16_lossy(&file[..n]));
+    // A zip is unpacked into a folder of its own, removed after.
+    let unpacked = picked
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        .then(|| std::env::temp_dir().join(format!("revictory-xbox-import-{}", std::process::id())));
+    let result = (|| -> Result<String, String> {
+        let look = match &unpacked {
+            Some(dir) => {
+                let _ = std::fs::remove_dir_all(dir);
+                xboxsave::unzip(&picked, dir)?;
+                dir.clone()
+            }
+            None => picked.parent().map(Path::to_path_buf).unwrap_or_default(),
+        };
+        let root = xboxsave::find_root(&look)
+            .ok_or_else(|| i18n::tr("No Xbox save export found there (its editable folder is missing).").to_owned())?;
+        let containers = xboxsave::read(&root)?;
+        let active = with(|s| s.choices.save_profile.clone()).unwrap_or_default();
+        let shown = profiles::display_name(&active);
+        let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
+        let prompt = format!(
+            "{} \"{shown}\"?\n\n{}\n\n{}",
+            i18n::tr("Import these Xbox saves into save profile"),
+            names.join(", "),
+            i18n::tr("The profile's current saves are backed up first (saves-backup), and the imported ones become the newest version of each save."),
+        );
+        // SAFETY: a Yes/No box over our window.
+        let answer = unsafe {
+            MessageBoxW(window, wide(&prompt).as_ptr(), wide(i18n::tr("Import Xbox save")).as_ptr(), MB_YESNO | MB_ICONQUESTION)
+        };
+        if answer != IDYES {
+            return Err(String::new());
+        }
+        profiles::backup_saves(&title_dir, &active).map_err(|e| format!("{}: {e}", i18n::tr("Could not back up the saves")))?;
+        let saves = profiles::saves_dir_for(&title_dir, &active);
+        let count = xboxsave::import(&containers, &saves)?;
+        Result::Ok(format!("{count} {} \"{shown}\".", i18n::tr("Xbox saves imported into save profile")))
+    })();
+    if let Some(dir) = &unpacked {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    match result {
+        Result::Ok(done) => status(window, &done),
+        Err(e) if e.is_empty() => {}
+        Err(e) => say(window, &format!("{}: {e}", i18n::tr("The Xbox save was not imported"))),
+    }
+    refresh_profiles(window);
+}
+
 fn open_profile_folder(window: HWND) {
     let Some(title_dir) = require_title_data_dir(window) else {
         return;
@@ -4836,6 +4922,10 @@ fn act(window: HWND, what: What) {
                 let _ = keep(&c);
             }
             again(window);
+            return;
+        }
+        What::ImportXbox => {
+            import_xbox_save(window);
             return;
         }
         What::SavesFolder => {
