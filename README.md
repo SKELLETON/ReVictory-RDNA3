@@ -258,7 +258,7 @@ first; restart starts it again from the launcher.
 | **Settings → Engine** | Defaults for your GPU, logs folder, page file setup |
 | **Settings → Game** | Game path, skip the intro, button prompts, clear caches, build pipelines |
 | **Settings → Keyboard & Mouse** | Controls (auto, mouse and keyboard, controller), mouse sensitivity, invert Y, invert wheel, vehicle camera auto-center, keyboard driving, and every key binding (click a key, press the new one) |
-| **Profiles** | Save profiles: new, duplicate, rename, delete, open folder; **Saves folder** puts saves, profiles and settings in a folder of your choice (the current ones can be copied there) |
+| **Profiles** | Save profiles: new, duplicate, rename, delete, open folder; **Saves folder** puts saves, profiles and settings in a folder of your choice (the current ones can be copied there); **Import Xbox save** brings in saves copied off an Xbox (a save tool's export, its `.zip` or the `container-index.json` in its folder) into the active profile, after backing its saves up |
 | **中文 / EN** (top bar) | The launcher in Simplified Chinese or English |
 
 The frame cap, upscaler and frame generation chosen here start the game but stay changeable in game
