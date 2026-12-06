@@ -21,6 +21,10 @@ const LARP_SIZES: [(u32, u32); 6] = [
     (1664, 936),
     (1280, 720),
 ];
+/// Whether `LARP_RESOLUTION` takes this size (one of the title's own).
+pub(super) fn larp_takes(size: (u32, u32)) -> bool {
+    LARP_SIZES.contains(&size)
+}
 /// `LARP_UPSCALER_SCALE` of each of [`PROFILES`] (`""`: the title's own upscaler).
 const PROFILE_SCALES: [&str; 6] = ["", "0.667", "0.58", "0.5", "0.333", "1"];
 /// The prefix of the settings the launcher passes on from what is typed in.
@@ -137,8 +141,10 @@ pub(super) const THREAD_PROFILES: [(&str, &str); 5] = [
     ("max", "Max"),
 ];
 /// Saved keys and display labels for the in-game button prompt icons (`VICTORY_PROMPTS`).
-pub(super) const PROMPT_STYLES: [(&str, &str); 3] = [
-    ("", "Xbox (Default)"),
+pub(super) const PROMPT_STYLES: [(&str, &str); 4] = [
+    // (Nothing passed: the game's F10 choice, else its own "auto".)
+    ("", "Game's choice (F10)"),
+    ("xbox", "Xbox"),
     ("playstation", "PlayStation"),
     ("keyboard", "Keyboard"),
 ];
@@ -395,6 +401,16 @@ impl Choices {
         c
     }
 
+    /// A 240 cap kept by a launcher before the one that writes `cap_checked`
+    /// (`own`, the launcher's file) was most likely its "Uncapped", which
+    /// v3.1 and v3.2 read as 240: the 60 cap, once. Someone who chose 240
+    /// chooses it again.
+    pub(super) fn settle_old_cap(&mut self, own: &str) {
+        if !lines(own).contains_key("cap_checked") && self.cap == CAPS[4].0 {
+            self.cap = CAPS[2].0.to_owned();
+        }
+    }
+
     /// Takes the picture options the game's menus (F1, F10) saved to larp's
     /// `settings.ini` (`ini`): the frame-rate cap, the upscaler and its mode,
     /// frame generation. A `default` value leaves the launcher's choice.
@@ -444,6 +460,20 @@ impl Choices {
             }
             _ => {}
         }
+        // Whose frame generation (the launcher offers DLSS's on NVIDIA cards
+        // and FSR's).
+        if self.nvidia {
+            match set("frame_generator") {
+                Some("fsr") => self.dlss_fg = 0,
+                Some("dlss") if self.dlss_fg < 2 => {
+                    self.dlss_fg = match set("frame_generation") {
+                        Some(times @ ("3x" | "4x")) => times.as_bytes()[0] - b'0',
+                        _ => 2,
+                    };
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The launcher's own file.
@@ -489,6 +519,8 @@ impl Choices {
             ("language", if self.chinese { "zh" } else { "en" }),
             ("controls", CONTROLS_MODES.get(self.controls_mode).map_or("auto", |(k, _)| *k)),
             ("extra", self.extra.as_str()),
+            // A 240 cap kept from here on was chosen (`Self::settle_old_cap`).
+            ("cap_checked", "1"),
         ];
         all.iter()
             .map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " ")))
@@ -563,16 +595,19 @@ impl Choices {
         if self.hide_cursor {
             set("LARP_HIDE_CURSOR", "1");
         }
-        set(
-            "LARP_PROMPTS",
-            match PROMPT_STYLES.get(self.prompts).map(|(k, _)| *k) {
-                Some("playstation") => "playstation",
-                // `keys`: the value larp's F10 menu entry knows too (its run
-                // takes `keyboard` as well).
-                Some("keyboard") => "keys",
-                _ => "xbox",
-            },
-        );
+        // Only a choice made here: otherwise the variable would go over the
+        // game's own F10 choice at every start.
+        let prompts = match PROMPT_STYLES.get(self.prompts).map(|(k, _)| *k) {
+            Some("xbox") => Some("xbox"),
+            Some("playstation") => Some("playstation"),
+            // `keys`: the value larp's F10 menu entry knows too (its run
+            // takes `keyboard` as well).
+            Some("keyboard") => Some("keys"),
+            _ => None,
+        };
+        if let Some(prompts) = prompts {
+            set("LARP_PROMPTS", prompts);
+        }
         for (k, v) in extra(&self.extra) {
             out.insert(k, v);
         }
@@ -735,7 +770,8 @@ mod tests {
         assert!(!off.contains_key("LARP_UPSCALER_SCALE"));
         assert_eq!(off["LARP_FRAME_GENERATION"], "0");
         assert_eq!(off["LARP_FRAME_RATE"], "30");
-        assert_eq!(off["LARP_PROMPTS"], "xbox");
+        // The game's own prompt choice stays.
+        assert!(!off.contains_key("LARP_PROMPTS"));
         assert_eq!(
             (
                 off["LARP_TRAINER"].as_str(),
@@ -790,6 +826,21 @@ mod tests {
         assert_eq!(super::frame_rate("0.000"), Some("60"));
         // An old "Uncapped" read back is the 60 cap.
         assert_eq!(Choices::read("cap=0.000\n", "frame_interval_ms=0.000\n").cap, "16.667");
+        // A 240 cap from a launcher before `cap_checked` is the 60 cap once;
+        // one kept since stays.
+        let mut old = Choices::read("exe=x\n", "frame_interval_ms=4.167\n");
+        old.settle_old_cap("exe=x\n");
+        assert_eq!(old.cap, "16.667");
+        let mut chosen = Choices::read("exe=x\n", "frame_interval_ms=4.167\n");
+        let own = Choices { cap: "4.167".into(), ..chosen.clone() }.own();
+        chosen.settle_old_cap(&own);
+        assert_eq!(chosen.cap, "4.167");
+        // On NVIDIA cards, whose frame generation the game's menu picked.
+        let mut nv_back = Choices { fsr: 3, framegen: true, dlss_fg: 3, ..Choices::default_for(Some(GpuVendor::Nvidia)) };
+        nv_back.take_game_settings("frame_generation = 2x\nframe_generator = fsr\n");
+        assert_eq!(nv_back.dlss_fg, 0);
+        nv_back.take_game_settings("frame_generation = 4x\nframe_generator = dlss\n");
+        assert_eq!(nv_back.dlss_fg, 4);
         let s = Choices { fsr4: false, ..amd.clone() }.settings(false);
         assert_eq!(s["LARP_FSR_VERSION"], "3");
         let s = amd.settings(false);
@@ -875,11 +926,19 @@ mod tests {
         );
         assert_eq!(
             Choices {
-                prompts: 2,
+                prompts: 3,
                 ..Choices::default()
             }
             .settings(false)["LARP_PROMPTS"],
             "keys"
+        );
+        assert_eq!(
+            Choices {
+                prompts: 1,
+                ..Choices::default()
+            }
+            .settings(false)["LARP_PROMPTS"],
+            "xbox"
         );
 
         // What is typed in goes over the rest; only larp's settings.

@@ -580,7 +580,7 @@ const WIDGETS: [Widget; 69] = [
         "Mouse sensitivity",
         700,
         106,
-        "How far the camera turns for a mouse movement. Also changeable in game (F10 â†’ Controls, or [ and ]).",
+        "How far the camera turns for a mouse movement. Also changeable in game (F10 \u{2192} Controls, or [ and ]).",
     ),
     ctl_row(What::InvertY, Kind::Switch, "Invert mouse Y", 260, 156, "Moving the mouse up looks down."),
     ctl_row(
@@ -1058,6 +1058,7 @@ fn on_larp(what: What) -> bool {
     !matches!(
         what,
         What::Ultrawide
+            | What::GpuSelect
             | What::RayTracing
             | What::PcQuality
             | What::HwRt
@@ -1190,25 +1191,20 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
                 fixed(&["FSR 4", "FSR 3.1"], usize::from(!c.fsr4))
             }
         }
+        // larp's FSR frame generation is the newest the card has (FSR 4's on
+        // the cards with it, else FSR 3.1's): no choice of its version. DLSS's
+        // 2x to 4x on NVIDIA cards.
         What::FramegenVersion => {
             if c.nvidia {
                 fixed(
-                    &[
-                        "FSR 4",
-                        "FSR 3.1",
-                        "DLSS FG (2x)",
-                        "DLSS FG (3x)",
-                        "DLSS FG (4x)",
-                    ],
+                    &["AMD FSR", "DLSS FG (2x)", "DLSS FG (3x)", "DLSS FG (4x)"],
                     match c.dlss_fg {
-                        2 => 2,
-                        3 => 3,
-                        4 => 4,
-                        _ => usize::from(c.framegen_3),
+                        2..=4 => usize::from(c.dlss_fg - 1),
+                        _ => 0,
                     },
                 )
             } else {
-                fixed(&["FSR 4", "FSR 3.1"], usize::from(c.framegen_3))
+                fixed(&["AMD FSR"], 0)
             }
         }
         What::Resolution => {
@@ -1221,7 +1217,12 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
                     } else if *k == "native"
                         && let Some((mw, mh)) = crate::support::resolution::primary_monitor_size()
                     {
-                        format!("Native ({mw}\u{00d7}{mh})")
+                        if super::choices::larp_takes((mw, mh)) {
+                            format!("Native ({mw}\u{00d7}{mh})")
+                        } else {
+                            // Not one of the game's sizes: the game keeps its own.
+                            format!("Native ({mw}\u{00d7}{mh}: not offered, 4K)")
+                        }
                     } else {
                         (*label).to_owned()
                     }
@@ -1341,16 +1342,8 @@ fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileIn
             }
         },
         What::FramegenVersion => match at {
-            0 => {
-                c.dlss_fg = 0;
-                c.framegen_3 = false;
-            }
-            1 => {
-                c.dlss_fg = 0;
-                c.framegen_3 = true;
-            }
-            2..=4 if c.nvidia => {
-                c.dlss_fg = at as u8;
+            1..=3 if c.nvidia => {
+                c.dlss_fg = at as u8 + 1;
                 c.dlss = true;
                 c.fsr4 = false;
             }
@@ -2362,8 +2355,10 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
         let (out_w, out_h) = s.choices.effective_output();
         let (caps, cap_i) = values(What::Cap, &s.choices);
         let cap_lbl = caps.get(cap_i).map_or("30 fps", String::as_str);
+        // "UW": larp's ultrawide view, which 3440x1440 gets (the launcher's
+        // own ultrawide switch does nothing on larp).
         let res_line =
-            if s.choices.ultrawide || crate::support::resolution::is_non_16_9(out_w, out_h) {
+            if (out_w, out_h) == (3440, 1440) {
                 format!("{out_w}\u{00d7}{out_h} UW  \u{00b7}  {cap_lbl}")
             } else {
                 format!("{out_w}\u{00d7}{out_h}  \u{00b7}  {cap_lbl}")
@@ -2381,14 +2376,7 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
         let up_line = if s.choices.series_s && !fsr_on {
             "Xbox Series S mode".to_owned()
         } else if !fsr_on {
-            format!(
-                "Native / Game Upscaler{}",
-                if s.choices.ray_tracing {
-                    " \u{00b7} Ray Tracing"
-                } else {
-                    ""
-                }
-            )
+            "Native / Game Upscaler".to_owned()
         } else {
             let eng = if s.choices.nvidia && s.choices.dlss {
                 "DLSS"
@@ -2410,20 +2398,13 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
             let fg = if s.choices.framegen {
                 match s.choices.dlss_fg {
                     2..=4 if s.choices.nvidia => format!(" \u{00b7} FG {}x", s.choices.dlss_fg),
-                    _ if s.choices.nvidia && s.choices.framegen_3 => " \u{00b7} FG 3.1".into(),
                     _ => " \u{00b7} FSR FG 2x".into(),
                 }
             } else {
                 String::new()
             };
-            format!(
-                "{eng} {tier}{fg}{}",
-                if s.choices.ray_tracing {
-                    " \u{00b7} RT"
-                } else {
-                    ""
-                }
-            )
+            // (No ray-tracing mark: the launcher has no say over it on larp.)
+            format!("{eng} {tier}{fg}")
         };
         c.text(
             &up_line,
@@ -2570,7 +2551,7 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
 fn short_row_desc(what: What) -> Option<&'static str> {
     Some(match what {
         What::Resolution => {
-            "Presentation resolution {2014} non-16:9 automatically enables Hor+ ultrawide."
+            "Output resolution. 3440\u{00d7}1440 gets the Hor+ ultrawide view."
         }
         What::Ultrawide => {
             "True Hor+ camera perspective for 16:10, 21:9, and 32:9 monitors without stretch."
@@ -2939,9 +2920,10 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
         }
         What::Prompts => {
             let (val, col) = match s.choices.prompts {
-                1 => ("LARP_PROMPTS=playstation", GOOD),
-                2 => ("LARP_PROMPTS=keys", GOOD),
-                _ => ("Xbox stock icons (default)", DIM),
+                1 => ("LARP_PROMPTS=xbox", GOOD),
+                2 => ("LARP_PROMPTS=playstation", GOOD),
+                3 => ("LARP_PROMPTS=keys", GOOD),
+                _ => ("The game's choice (F10)", DIM),
             };
             ("ICONS", val.into(), col)
         }
@@ -3016,7 +2998,8 @@ fn draw_settings(c: &Canvas, s: &State) {
 
             let (out_w, out_h) = s.choices.effective_output();
             let non_16_9 = crate::support::resolution::is_non_16_9(out_w, out_h);
-            let uw_on = s.choices.ultrawide || non_16_9;
+            // larp's ultrawide view: 3440x1440 only.
+            let uw_on = (out_w, out_h) == (3440, 1440);
             let render_str =
                 if let Some((rw, rh)) = upscaler_render_size(s.choices.fsr, (out_w, out_h)) {
                     format!("{rw}\u{00d7}{rh}")
@@ -5115,11 +5098,19 @@ fn act(window: HWND, what: What) {
             let vendor = with(|s| s.gpu.as_ref().map(|g| g.vendor)).flatten();
             show(
                 window,
+                // Defaults of the picture and engine options: where the game
+                // and its saves are, the language, the controls and the
+                // typed-in settings stay as they are.
                 Choices {
                     exe: cur.exe,
                     adapter: cur.adapter,
                     save_profile: cur.save_profile,
                     prompts: cur.prompts,
+                    data_dir: cur.data_dir,
+                    chinese: cur.chinese,
+                    mouse: cur.mouse,
+                    controls_mode: cur.controls_mode,
+                    extra: cur.extra,
                     ..Choices::default_for(vendor)
                 },
             );
@@ -5177,12 +5168,12 @@ fn act(window: HWND, what: What) {
                 browse(window);
                 return;
             }
-            let (cache, prepare) =
-                with(|s| (s.cache, s.choices.prepare)).unwrap_or((CacheHealth::Checking, false));
+            // (`prepare`, v2's "prepare before each start", is no longer
+            // offered: one kept in launcher.txt does nothing.)
+            let cache = with(|s| s.cache).unwrap_or(CacheHealth::Checking);
             match cache {
                 CacheHealth::Checking => return,
                 CacheHealth::Cold | CacheHealth::NeedsWork(_) => warm_jobs_for(cache),
-                CacheHealth::Warm(_) if prepare => vec![Job::Shaders, Job::Warm, Job::Play],
                 CacheHealth::Warm(_) => vec![Job::Play],
             }
         }
@@ -5473,9 +5464,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         }
         // A key binding waiting for its key: the key pressed (Esc cancels), or
         // the middle and side mouse buttons.
-        WM_KEYDOWN | WM_SYSKEYDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
-            if with(|s| s.capturing.is_some()).unwrap_or(false) =>
+        // (Alt is taken when it is let go, alone: pressed, it may start Alt+Tab.)
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_KEYUP | WM_SYSKEYUP
+            if with(|s| s.capturing.is_some()).unwrap_or(false)
+                && (!matches!(message, WM_KEYUP | WM_SYSKEYUP) || w == 0x12) =>
         {
+            if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) && w == 0x12 {
+                return 0;
+            }
             let vk = match message {
                 WM_MBUTTONDOWN => 0x04,
                 WM_XBUTTONDOWN => {
@@ -5838,13 +5834,17 @@ pub(super) fn run() -> Result<()> {
         PostMessageW(window, AGILITY_CHECK, 0, 0);
         let mut message = MSG::default();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-            if message.message == WM_KEYDOWN
-                && message.hwnd != window
-                && (message.wParam == usize::from(VK_RETURN)
-                    || message.wParam == usize::from(VK_ESCAPE))
-            {
-                SendMessageW(window, WM_KEYDOWN, message.wParam, message.lParam);
-                continue;
+            // Esc in a text box acts as on the window; Enter there ends the
+            // typing and does not start the game.
+            if message.message == WM_KEYDOWN && message.hwnd != window {
+                if message.wParam == usize::from(VK_ESCAPE) {
+                    SendMessageW(window, WM_KEYDOWN, message.wParam, message.lParam);
+                    continue;
+                }
+                if message.wParam == usize::from(VK_RETURN) {
+                    SetFocus(window);
+                    continue;
+                }
             }
             TranslateMessage(&message);
             DispatchMessageW(&message);
@@ -6027,10 +6027,7 @@ mod tests {
         // AMD / non-NVIDIA hides NVIDIA DLSS and DLSS FG options; NVIDIA exposes both.
         let amd = Choices::default_for(Some(GpuVendor::Amd));
         assert_eq!(values(What::FsrVersion, &amd).0, vec!["FSR 4", "FSR 3.1"]);
-        assert_eq!(
-            values(What::FramegenVersion, &amd).0,
-            vec!["FSR 4", "FSR 3.1"]
-        );
+        assert_eq!(values(What::FramegenVersion, &amd).0, vec!["AMD FSR"]);
         let nv = Choices::default_for(Some(GpuVendor::Nvidia));
         assert_eq!(
             values(What::FsrVersion, &nv).0,
@@ -6038,14 +6035,15 @@ mod tests {
         );
         assert_eq!(
             values(What::FramegenVersion, &nv).0,
-            vec![
-                "FSR 4",
-                "FSR 3.1",
-                "DLSS FG (2x)",
-                "DLSS FG (3x)",
-                "DLSS FG (4x)"
-            ]
+            vec!["AMD FSR", "DLSS FG (2x)", "DLSS FG (3x)", "DLSS FG (4x)"]
         );
+        // Each DLSS FG entry picks its multiplier and shows as picked.
+        let mut nv_fg = nv.clone();
+        for at in 0..4 {
+            choose(What::FramegenVersion, at, &mut nv_fg);
+            assert_eq!(values(What::FramegenVersion, &nv_fg).1, at);
+        }
+        assert_eq!(nv_fg.dlss_fg, 4);
         // Ultra Performance tier renders at 1/3 scale.
         assert_eq!(upscaler_render_size(4, (3840, 2160)), Some((1280, 720)));
         assert_eq!(upscaler_render_size(4, (5120, 2160)), Some((1706, 720)));

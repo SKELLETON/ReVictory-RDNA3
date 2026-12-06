@@ -1045,6 +1045,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+            // A list of barriers alone still orders work: it may not be left
+            // out of its submission (`HostList::skippable`).
+            list.must_run();
         }
     }
     0

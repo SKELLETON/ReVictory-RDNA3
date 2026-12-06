@@ -96,7 +96,20 @@ pub fn captured() -> bool {
     MENU.load(Relaxed)
 }
 
+/// The drawer could not be drawn (`panel::draw`): it stays shut for the run.
+static BROKEN: AtomicBool = AtomicBool::new(false);
+
+/// The drawer cannot be drawn this run: shut, and not opened again (it would
+/// take the keyboard and mouse with nothing on screen).
+pub(crate) fn drawer_broken() {
+    BROKEN.store(true, Relaxed);
+    set_menu(false);
+}
+
 pub(crate) fn set_menu(open: bool) {
+    if open && BROKEN.load(Relaxed) {
+        return;
+    }
     if !enabled() || MENU.swap(open, Relaxed) == open {
         return;
     }

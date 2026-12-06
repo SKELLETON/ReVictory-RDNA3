@@ -141,6 +141,7 @@ pub(crate) fn draw(
             Err(e) => {
                 tracing::warn!(error = %e, "overlay: no painter; the ReVictory drawer is not shown");
                 p.failed = true;
+                super::drawer_broken();
                 return None;
             }
         }
@@ -232,6 +233,7 @@ pub(crate) fn draw(
     ) {
         tracing::warn!(error = %e, "overlay: not drawn; the ReVictory drawer is off for this run");
         p.failed = true;
+        super::drawer_broken();
     }
     // SAFETY: as above.
     unsafe { l.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, held)]) };

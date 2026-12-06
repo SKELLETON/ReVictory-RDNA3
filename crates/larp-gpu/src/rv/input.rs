@@ -161,6 +161,11 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
         if !super::captured() {
             return None;
         }
+        // Alt+F4 closes the game as ever (Windows sends it as a system key).
+        const VK_F4: u16 = 0x73;
+        if msg == WM_SYSKEYDOWN && vk == VK_F4 {
+            return None;
+        }
         if key_down && vk == VK_ESCAPE && !super::ui::wants_keyboard() {
             super::set_menu(false);
             return Some(0);

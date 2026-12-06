@@ -1366,7 +1366,10 @@ fn point(on_update: bool) {
     if base == 0 {
         return;
     }
-    let want_tick = any_ticking() && tick_due();
+    // The tick goes through the game's task queue and reads its player: not
+    // in a build whose code differs there (`ALWAYS`; then no cheat is
+    // offered).
+    let want_tick = any_ticking() && tick_due() && allowed.iter().any(|(_, a)| a.is_ok());
     if !feed::cheats_pending() && !want_tick {
         return;
     }

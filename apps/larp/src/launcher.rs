@@ -694,13 +694,13 @@ fn newer_game_settings() -> Option<String> {
 /// What was kept; the game next to us where none was chosen or it is gone.
 fn kept() -> Choices {
     let own = read("launcher.txt");
-    let saved_adapter = choices::lines(&own)
-        .get("adapter")
-        .cloned()
-        .unwrap_or_default();
-    let active_gpu = selected_gpu(&saved_adapter);
+    // larp makes its device on the system's default GPU and takes no choice of
+    // one: an adapter picked in earlier launchers (and its vendor's defaults)
+    // never reached the game, so it is dropped.
+    let active_gpu = selected_gpu("");
     let vendor = active_gpu.as_ref().map(|g| g.vendor);
     let mut c = Choices::read_for(&own, &read("overlay.txt"), vendor);
+    c.adapter.clear();
     c.mouse = controls::load();
     i18n::set_chinese(c.chinese);
     // What the game's menus (F1, F10) changed since the launcher last kept its
@@ -708,19 +708,7 @@ fn kept() -> Choices {
     if let Some(ini) = newer_game_settings() {
         c.take_game_settings(&ini);
     }
-    // If the saved adapter is no longer installed (e.g. a second GPU was
-    // removed), clear `c.adapter` so we never pass a stale VICTORY_D3D12_ADAPTER
-    // that fails D3D12CreateDevice, and sync vendor-specific flags cleanly.
-    if !c.adapter.trim().is_empty()
-        && !detected_gpus()
-            .iter()
-            .any(|g| g.name.eq_ignore_ascii_case(c.adapter.trim()))
-    {
-        c.adapter.clear();
-        if let Some(gpu) = active_gpu {
-            c.apply_vendor_defaults(gpu.vendor);
-        }
-    }
+    c.settle_old_cap(&own);
     let beside = here().join(TITLE);
     if beside.is_file() {
         c.exe = beside.to_string_lossy().into_owned();

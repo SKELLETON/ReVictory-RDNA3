@@ -21,6 +21,14 @@ use std::time::{Duration, Instant};
 #[cfg(all(windows, target_arch = "x86_64"))]
 use crate::rv::title::peek;
 
+/// Seconds from a plan as a [`Duration`]: below zero, not a number or too
+/// large for one is none (`Duration::from_secs_f64` panics on them, and a
+/// panic mid-step left the pad held).
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn secs(s: f64) -> Duration {
+    Duration::try_from_secs_f64(s.max(0.0)).unwrap_or(Duration::ZERO)
+}
+
 // ---------------------------------------------------------------------------
 // Gamepad button bitmask (matches `modules::gameinput`)
 // ---------------------------------------------------------------------------
@@ -1385,7 +1393,7 @@ mod title {
                 let before = read_player_pose(base).map(|(p, _)| p);
                 tracing::info!(attempt, nudge_s, "BENCH_PREP: nudging left stick forward to exit leaning/idle scenario");
                 set_pad_state(BenchPad { left_y: 1.0, ..BenchPad::default() });
-                std::thread::sleep(Duration::from_secs_f64(nudge_s));
+                std::thread::sleep(secs(nudge_s));
                 clear_pad_state();
                 std::thread::sleep(Duration::from_millis(350));
                 let moved = match (before, read_player_pose(base).map(|(p, _)| p)) {
@@ -1421,7 +1429,7 @@ mod title {
                 Step::WaitWorld { press_a, timeout_s, settle_s } => {
                     tracing::info!(step = idx + 1, press_a, timeout_s, settle_s, "BENCH_STEP: waiting for player in 3D world");
                     let start = Instant::now();
-                    let limit = Duration::from_secs_f64((*timeout_s).max(1.0));
+                    let limit = secs((*timeout_s).max(1.0));
                     let mut last_press = Instant::now() - Duration::from_secs(10);
                     let mut entered = false;
                     while start.elapsed() < limit {
@@ -1458,7 +1466,7 @@ mod title {
                     // Wait for the game's post-load world intro / camera zoom-in vignette to hand over control.
                     if *settle_s > 0.0 {
                         tracing::info!(settle_s, "BENCH_WORLD_SETTLE: waiting for post-load world intro / camera handoff");
-                        std::thread::sleep(Duration::from_secs_f64(*settle_s));
+                        std::thread::sleep(secs(*settle_s));
                     }
                 }
                 Step::FreePlayer { exit_vehicle, nudge_s } => {
@@ -1468,7 +1476,7 @@ mod title {
                 }
                 Step::Wait { seconds } => {
                     tracing::info!(step = idx + 1, seconds, "BENCH_STEP: wait");
-                    std::thread::sleep(Duration::from_secs_f64((*seconds).max(0.0)));
+                    std::thread::sleep(secs((*seconds).max(0.0)));
                 }
                 Step::Press { buttons, hold_ms, after_ms, repeat } => {
                     tracing::info!(step = idx + 1, buttons = format_args!("{buttons:#x}"), hold_ms, after_ms, repeat, "BENCH_STEP: press");
@@ -1484,7 +1492,7 @@ mod title {
                 Step::Hold { name, pad, seconds } => {
                     tracing::info!(step = idx + 1, name = %name, seconds, "BENCH_STEP: hold input");
                     set_pad_state(*pad);
-                    std::thread::sleep(Duration::from_secs_f64((*seconds).max(0.0)));
+                    std::thread::sleep(secs((*seconds).max(0.0)));
                     clear_pad_state();
                 }
                 Step::Env { hour, minute, weather } => {
@@ -1605,9 +1613,9 @@ mod title {
                         Duration::from_secs(10),
                     );
                     if *settle_s > 0.0 {
-                        std::thread::sleep(Duration::from_secs_f64(*settle_s));
+                        std::thread::sleep(secs(*settle_s));
                     }
-                    let duration = Duration::from_secs_f64(dur_s);
+                    let duration = secs(dur_s);
                     let started_at = Instant::now();
                     {
                         let mut guard = ACTIVE_GLIDE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1680,7 +1688,7 @@ mod title {
                 Step::Measure { name, settle_s, seconds } => {
                     if *settle_s > 0.0 {
                         tracing::info!(spot = %name, settle_s, "BENCH_SPOT_SETTLE: waiting for streaming/pipelines to settle");
-                        std::thread::sleep(Duration::from_secs_f64(*settle_s));
+                        std::thread::sleep(secs(*settle_s));
                     }
                     let frames_start = larp_gpu::frame::current();
                     let pose_start = read_player_pose(base).map(|(p, _)| p);
@@ -1694,7 +1702,7 @@ mod title {
                         "BENCH_SPOT_START"
                     );
                     let measure_start = Instant::now();
-                    std::thread::sleep(Duration::from_secs_f64((*seconds).max(0.1)));
+                    std::thread::sleep(secs((*seconds).max(0.1)));
                     let elapsed = measure_start.elapsed().as_secs_f64();
                     let frames_end = larp_gpu::frame::current();
                     let delta_frames = frames_end.saturating_sub(frames_start);
@@ -1971,7 +1979,9 @@ mod title {
                 // Wait briefly for the title image and hooks to settle (same as `title_cheats`).
                 std::thread::sleep(Duration::from_secs(1));
                 let _ = VERIFIED.set(verify(base));
-                if coords_env || bench_env.is_some() {
+                // The F9 bookmark writer only when asked for: a benchmark run
+                // needs none.
+                if coords_env {
                     spawn_coords_watcher(base);
                 }
                 if let Some(spec) = bench_env {
