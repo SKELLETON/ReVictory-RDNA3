@@ -127,10 +127,36 @@ fn probe_cache(window: HWND, c: Choices) {
 }
 
 fn probe_cache_sync(_c: &Choices) -> Result<CacheHealth> {
-    // larp keeps its pipeline library itself (`LARP_CACHE_DIR`): ready as it is.
+    // larp keeps its cache itself (`LARP_CACHE_DIR`, else
+    // `%LOCALAPPDATA%\larp\cache`) and translates shaders as the game runs:
+    // always ready to start. What it holds is counted for the Game & Cache
+    // page: the translated shaders (`shaders\`) and the pipelines kept made
+    // at the start (`pipelines\used-pipelines.txt`, one a line).
+    let cache = std::env::var_os("LARP_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("larp").join("cache")));
+    let (mut shaders, mut used) = (0usize, 0usize);
+    if let Some(cache) = cache {
+        let mut stack = vec![cache.join("shaders")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                match entry.file_type() {
+                    Result::Ok(t) if t.is_dir() => stack.push(entry.path()),
+                    Result::Ok(t) if t.is_file() => shaders += 1,
+                    _ => {}
+                }
+            }
+        }
+        if let Result::Ok(text) = std::fs::read_to_string(cache.join("pipelines").join("used-pipelines.txt")) {
+            used = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<std::collections::HashSet<_>>().len();
+        }
+    }
     Ok(CacheHealth::Warm(CacheCounts {
         shaders_fresh: true,
-        shaders_any: true,
+        shaders_any: shaders > 0,
+        shaders_count: shaders,
+        used_total: used,
         ..CacheCounts::default()
     }))
 }

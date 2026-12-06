@@ -386,9 +386,11 @@ impl Choices {
         {
             c.cap = cap.clone();
         }
-        // "Uncapped" of earlier launchers is the 240 cap now.
+        // "Uncapped" of earlier launchers is the 60 cap now: it never was
+        // uncapped (it passed nothing, so the title kept its own 30), and an
+        // uncapped run judders with frame generation and loads the CPU.
         if c.cap.parse::<f64>().is_ok_and(|ms| ms <= 0.0) {
-            c.cap = CAPS[4].0.to_owned();
+            c.cap = CAPS[2].0.to_owned();
         }
         c
     }
@@ -565,7 +567,9 @@ impl Choices {
             "LARP_PROMPTS",
             match PROMPT_STYLES.get(self.prompts).map(|(k, _)| *k) {
                 Some("playstation") => "playstation",
-                Some("keyboard") => "keyboard",
+                // `keys`: the value larp's F10 menu entry knows too (its run
+                // takes `keyboard` as well).
+                Some("keyboard") => "keys",
                 _ => "xbox",
             },
         );
@@ -609,9 +613,9 @@ impl Choices {
 /// second, those larp takes); `None` (uncapped): larp's own.
 fn frame_rate(cap_ms: &str) -> Option<&'static str> {
     let ms: f64 = cap_ms.trim().parse().ok()?;
-    // "Uncapped" (0) of earlier launchers: larp's highest cap.
+    // "Uncapped" (0) of earlier launchers: 60 ([`Choices::read_for`]).
     if ms <= 0.0 {
-        return Some("240");
+        return Some("60");
     }
     let fps = 1000.0 / ms;
     [("30", 30.0), ("40", 40.0), ("60", 60.0), ("120", 120.0), ("240", 240.0)]
@@ -783,7 +787,9 @@ mod tests {
         assert_eq!((back.cap.as_str(), back.fsr, back.framegen), ("8.333", 3, false));
         back.take_game_settings("frame_rate = default\nupscaler = off\n");
         assert_eq!((back.cap.as_str(), back.fsr), ("8.333", 0));
-        assert_eq!(super::frame_rate("0.000"), Some("240"));
+        assert_eq!(super::frame_rate("0.000"), Some("60"));
+        // An old "Uncapped" read back is the 60 cap.
+        assert_eq!(Choices::read("cap=0.000\n", "frame_interval_ms=0.000\n").cap, "16.667");
         let s = Choices { fsr4: false, ..amd.clone() }.settings(false);
         assert_eq!(s["LARP_FSR_VERSION"], "3");
         let s = amd.settings(false);
@@ -849,7 +855,7 @@ mod tests {
         assert_eq!(ss.settings(false)["LARP_RESOLUTION"], "1920x1080");
         assert_eq!(ss.run_arguments(), ["--console", "series-s"]);
 
-        // "Uncapped" of earlier launchers is larp's highest cap (it used to leave the
+        // "Uncapped" of earlier launchers is the 60 cap (it used to leave the
         // title's own 30); the intro is skipped through the title's arguments.
         assert_eq!(
             Choices {
@@ -857,7 +863,7 @@ mod tests {
                 ..Choices::default()
             }
             .settings(false)["LARP_FRAME_RATE"],
-            "240"
+            "60"
         );
         assert_eq!(
             Choices {
@@ -873,7 +879,7 @@ mod tests {
                 ..Choices::default()
             }
             .settings(false)["LARP_PROMPTS"],
-            "keyboard"
+            "keys"
         );
 
         // What is typed in goes over the rest; only larp's settings.

@@ -506,7 +506,7 @@ const WIDGETS: [Widget; 69] = [
         Scope::Tab(Tab::Play),
         "LAUNCH",
         [896, 587, 228, 46],
-        "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm used pipelines.",
+        "Starts the game. Shaders are translated and pipelines made as it runs; those drawn before are kept made from the start.",
     ),
     // --- Shared bottom command bar (Settings & Profiles) ---
     Widget {
@@ -522,7 +522,7 @@ const WIDGETS: [Widget; 69] = [
         Scope::Dock,
         "LAUNCH",
         [896, 587, 228, 46],
-        "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm used pipelines.",
+        "Starts the game. Shaders are translated and pipelines made as it runs; those drawn before are kept made from the start.",
     ),
     // --- Settings left navigation rail (5 clean single-column categories) ---
     Widget {
@@ -1145,8 +1145,18 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
     match what {
         What::ControlsMode => fixed(&CONTROLS_MODES.map(|(_, name)| name), c.controls_mode.min(CONTROLS_MODES.len() - 1)),
         What::MouseSens => {
-            let at = controls::SENSITIVITIES.iter().position(|v| *v == c.mouse.sensitivity).unwrap_or(3);
-            (controls::SENSITIVITIES.iter().map(|v| format!("{v}x")).collect(), at)
+            let mut all: Vec<String> = controls::SENSITIVITIES.iter().map(|v| format!("{v}x")).collect();
+            // A value the list does not hold (set in the game's F10 page):
+            // shown as it is, after the list, and kept.
+            let same = |v: &&str| v.parse::<f32>().ok() == c.mouse.sensitivity.parse::<f32>().ok();
+            match controls::SENSITIVITIES.iter().position(same) {
+                Some(at) => (all, at),
+                None => {
+                    all.push(format!("{}x ({})", c.mouse.sensitivity, i18n::tr("custom")));
+                    let at = all.len() - 1;
+                    (all, at)
+                }
+            }
         }
         What::Fsr => {
             let out = c.effective_output();
@@ -1301,6 +1311,7 @@ fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileIn
     match what {
         What::ControlsMode => c.controls_mode = at.min(CONTROLS_MODES.len() - 1),
         What::MouseSens => {
+            // (Past the list: the custom value, kept as it is.)
             if let Some(v) = controls::SENSITIVITIES.get(at) {
                 c.mouse.sensitivity = (*v).to_owned();
             }
@@ -2928,8 +2939,8 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
         }
         What::Prompts => {
             let (val, col) = match s.choices.prompts {
-                1 => ("VICTORY_PROMPTS=playstation", GOOD),
-                2 => ("VICTORY_PROMPTS=keyboard", GOOD),
+                1 => ("LARP_PROMPTS=playstation", GOOD),
+                2 => ("LARP_PROMPTS=keys", GOOD),
                 _ => ("Xbox stock icons (default)", DIM),
             };
             ("ICONS", val.into(), col)
@@ -3257,7 +3268,7 @@ fn draw_settings(c: &Canvas, s: &State) {
             c.text("LAUNCH OVERRIDES", [700, 296, 416, 18], 10, 700, DIM, LINE);
             c.slate_panel([700, 318, 416, 36], INPUT_BG_ARGB, BORDER_CRISP_ARGB);
             c.text(
-                "Semicolon-separated VICTORY_* variables applied over all other settings.",
+                "Semicolon-separated LARP_* settings applied over all others.",
                 [700, 360, 416, 32],
                 11,
                 400,
@@ -3340,10 +3351,18 @@ fn draw_settings(c: &Canvas, s: &State) {
                     DIM,
                 ),
                 CacheHealth::NeedsWork(cnt) | CacheHealth::Warm(cnt) => {
-                    let (sv, ss, sc) = if cnt.shaders_fresh {
+                    // (larp translates shaders as the game runs: the count is
+                    // what its cache holds, and none yet is not an error.)
+                    let (sv, ss, sc) = if cnt.shaders_fresh && cnt.shaders_count == 0 {
                         (
-                            format!("{} shaders up to date", fmt_num(cnt.shaders_count)),
-                            "Matches current renderer flags".into(),
+                            i18n::tr("None translated yet").to_owned(),
+                            i18n::tr("Translated as the game runs").to_owned(),
+                            SUBTEXT,
+                        )
+                    } else if cnt.shaders_fresh {
+                        (
+                            format!("{} {}", fmt_num(cnt.shaders_count), i18n::tr("shaders translated")),
+                            i18n::tr("Translated as the game runs").to_owned(),
                             GOOD,
                         )
                     } else if cnt.shaders_any {
@@ -3361,8 +3380,8 @@ fn draw_settings(c: &Canvas, s: &State) {
                     };
                     let (pv, ps, pc) = if cnt.used_total == 0 {
                         (
-                            "None recorded yet".into(),
-                            "Run once or use Warm All".into(),
+                            i18n::tr("None recorded yet").to_owned(),
+                            i18n::tr("Fills as you play; kept made from the next start").to_owned(),
                             DIM,
                         )
                     } else if cnt.used_missing > 0 {
@@ -3373,12 +3392,8 @@ fn draw_settings(c: &Canvas, s: &State) {
                         )
                     } else {
                         (
-                            format!(
-                                "{} / {} warm",
-                                fmt_num(cnt.used_total),
-                                fmt_num(cnt.used_total)
-                            ),
-                            "Ready for stutter-free launch".into(),
+                            format!("{} {}", fmt_num(cnt.used_total), i18n::tr("kept made at start")),
+                            i18n::tr("Pipelines drawn before: no hitch on their first draw").to_owned(),
                             GOOD,
                         )
                     };
@@ -3389,7 +3404,7 @@ fn draw_settings(c: &Canvas, s: &State) {
             let box_r = [698, 316, 418, 122];
             for (bx, title, val, sub, col) in [
                 (box_l, "TRANSLATED SHADERS", sh_val, sh_sub, sh_col),
-                (box_r, "USED PIPELINES", pl_val, pl_sub, pl_col),
+                (box_r, "KEPT PIPELINES", pl_val, pl_sub, pl_col),
             ] {
                 c.slate_panel(bx, PANEL_BG_ARGB, HAIRLINE_ARGB);
                 c.fill_rect_argb([bx[0], bx[1], 2, bx[3]], 0xff00_0000 | col);
@@ -3433,7 +3448,7 @@ fn draw_settings(c: &Canvas, s: &State) {
             c.line_argb(260, 248, 1116, 248, 1.0, HAIRLINE_ARGB);
             c.text("KEY BINDINGS", [260, 254, 200, 28], 12, 700, ACCENT, LINE);
             c.text(
-                "Click a key, then press the new one (Esc cancels). Left and right mouse buttons always shoot and aim.",
+                "Click a key, then press the new one (Esc cancels). Left and right mouse buttons always shoot and aim; 1 to 4 are always the D-pad.",
                 [420, 254, 548, 28],
                 10,
                 400,
@@ -4161,6 +4176,37 @@ fn pick_saves_folder(window: HWND) {
     set_saves_folder(window, picked);
 }
 
+/// Whether `path` is `folder` or inside it, by their components and in any
+/// case (Windows paths), whether or not either exists yet.
+fn same_or_inside(path: &Path, folder: &Path) -> bool {
+    let parts = |p: &Path| -> Vec<String> {
+        // The deepest part that exists, resolved (short names, links), and
+        // the rest as given.
+        let mut head = p.to_path_buf();
+        let mut tail = Vec::new();
+        let resolved = loop {
+            if let Result::Ok(real) = std::fs::canonicalize(&head) {
+                break real;
+            }
+            match (head.file_name().map(std::ffi::OsStr::to_os_string), head.parent()) {
+                (Some(name), Some(parent)) => {
+                    tail.push(name);
+                    head = parent.to_path_buf();
+                }
+                _ => break p.to_path_buf(),
+            }
+        };
+        let p = tail.into_iter().rev().fold(resolved, |acc, name| acc.join(name));
+        p.components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .map(|c| c.as_os_str().to_string_lossy().trim_start_matches(r"\\?\").to_lowercase())
+            .filter(|c| !c.is_empty())
+            .collect()
+    };
+    let (path, folder) = (parts(path), parts(folder));
+    path.len() >= folder.len() && path[..folder.len()] == folder[..]
+}
+
 /// Keeps `dir` as the data folder (`""`: the default). When the folder it
 /// leaves has saves and the new one has none, offers to copy them over
 /// (nothing is deleted).
@@ -4174,7 +4220,16 @@ fn set_saves_folder(window: HWND, dir: String) {
     } else {
         PathBuf::from(dir.trim())
     };
-    if old == new {
+    if same_or_inside(&new, &old) && same_or_inside(&old, &new) {
+        return;
+    }
+    // A folder inside the other: copying would copy it into itself (until
+    // Windows' path length stops it), and one would hold the other's saves.
+    if same_or_inside(&new, &old) || same_or_inside(&old, &new) {
+        say(
+            window,
+            i18n::tr("Choose a folder that is not inside the current saves folder, and does not hold it."),
+        );
         return;
     }
     let has = |p: &Path| std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some());
@@ -5438,6 +5493,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     return None;
                 }
                 let name = controls::vk_name(vk)?;
+                // The game always takes 1 to 4 as the D-pad (larp's
+                // `build_bindings`), whatever else they are bound to: on
+                // another action they would press both.
+                let action = controls::ACTIONS.get(i).map_or("", |(k, _, _)| *k);
+                if matches!(name.as_str(), "1" | "2" | "3" | "4") && !action.starts_with("dpad_") {
+                    s.status = i18n::tr("Keys 1 to 4 are always the D-pad in the game; choose another key.").to_owned();
+                    return None;
+                }
                 // A key bound elsewhere moves here (no two actions share one).
                 for (j, k) in s.choices.mouse.keys.iter_mut().enumerate() {
                     if j != i && *k == name {
@@ -5627,7 +5690,7 @@ fn edits(window: HWND) {
             EXTRA,
             [710, 327, 396, 18],
             13,
-            "VICTORY_NAME=value; VICTORY_OTHER=value",
+            "LARP_NAME=value; LARP_OTHER=value",
         ),
     ] {
         // SAFETY: a control in our window, with a font for the process's life.
@@ -5820,6 +5883,20 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saves_folder_inside_the_other_is_seen() {
+        let base = std::env::temp_dir().join(format!("revictory-inside-{}", std::process::id()));
+        let old = base.join("Data");
+        std::fs::create_dir_all(&old).unwrap();
+        assert!(same_or_inside(&old.join("New"), &old), "a new folder under the old one");
+        assert!(same_or_inside(&old.join("a").join("b"), &old));
+        assert!(same_or_inside(&old, &base), "the old one under the new");
+        assert!(same_or_inside(Path::new(&old.to_string_lossy().to_uppercase()), &old), "any case");
+        assert!(!same_or_inside(&base.join("Database"), &old), "a name that starts alike is apart");
+        assert!(!same_or_inside(&base.join("Other"), &old));
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     fn test_state(tab: Tab, sub: SettingsSub, advanced_engine: bool) -> State {
         let exe = std::env::current_exe()

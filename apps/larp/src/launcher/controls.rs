@@ -94,8 +94,11 @@ impl Controls {
         for (k, v) in entries(text) {
             match k.as_str() {
                 "sensitivity" | "mouse_sensitivity" => {
-                    if let Ok(n) = v.parse::<f32>() {
-                        c.sensitivity = nearest_sensitivity(n).to_owned();
+                    // Kept exactly as the file has it (the game's F10 page
+                    // writes values like 1.30 that the list does not hold),
+                    // so saving it back changes nothing.
+                    if v.trim().parse::<f32>().is_ok_and(|n| n.is_finite() && n >= 0.01) {
+                        c.sensitivity = v.trim().to_owned();
                     }
                 }
                 "invert_y" => c.invert_y = on(&v),
@@ -155,18 +158,6 @@ impl Controls {
         text.push_str("\r\n");
         text
     }
-}
-
-fn nearest_sensitivity(n: f32) -> &'static str {
-    SENSITIVITIES
-        .iter()
-        .min_by(|a, b| {
-            let da = (a.parse::<f32>().unwrap_or(1.0) - n).abs();
-            let db = (b.parse::<f32>().unwrap_or(1.0) - n).abs();
-            da.total_cmp(&db)
-        })
-        .copied()
-        .unwrap_or("1.0")
 }
 
 /// Reads the launcher's `controls.ini` (defaults when there is none).
@@ -276,7 +267,10 @@ mod tests {
     fn reads_and_writes_keeping_the_rest() {
         let old = "; mine\nsensitivity = 1.6\ninvert_y = 1\njump = Space\n[x]\nfocus = Mouse4\n";
         let mut c = Controls::parse(old);
-        assert_eq!(c.sensitivity, "1.5");
+        // Exactly as written, not rounded to the list (the game's F10 page
+        // writes such values): saved back unchanged.
+        assert_eq!(c.sensitivity, "1.6");
+        assert!(c.clone().into_text(old).contains("sensitivity = 1.6"));
         assert!(c.invert_y && c.auto_center && !c.keyboard_driving);
         let jump = ACTIONS.iter().position(|(k, _, _)| *k == "jump").unwrap();
         assert_eq!(c.keys[jump], "SPACE");
