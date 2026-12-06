@@ -13302,7 +13302,7 @@ impl Host {
             // ReVictory's F1 drawer, if open (`crate::rv`).
             if crate::rv::panel::shown()
                 && let Some(kept) =
-                    crate::rv::panel::draw(self, list, &back, (width, height), format, D3D12_RESOURCE_STATE_COPY_DEST)
+                    crate::rv::panel::draw(self, list, &back, (width, height), format, D3D12_RESOURCE_STATE_COPY_DEST, false)
             {
                 for resource in &kept {
                     copy.keep(resource);

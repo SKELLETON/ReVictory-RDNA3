@@ -239,6 +239,11 @@ fn default_data_dir() -> Result<PathBuf> {
     Ok(home()?.join("data"))
 }
 
+/// Whether a run takes [`own_fidelityfx`]: FSR 4 chosen (not DLSS).
+fn own_fsr_wanted(c: &Choices) -> bool {
+    c.fsr4 && !(c.nvidia && c.dlss)
+}
+
 /// The user's own FidelityFX build (FSR 4 Lite, ...): `<game folder>\fidelityfx`
 /// when FidelityFX's loader is in it.
 pub(super) fn own_fidelityfx(game_dir: &Path) -> Option<PathBuf> {
@@ -283,8 +288,10 @@ fn job_env(
     // shipped): a `fidelityfx` folder in the game's folder with FidelityFX's
     // loader in it is used in place of the bundled `fsr\`, as ReVictory v2
     // did. Copy the bundled files there, replace amd_fidelityfx_upscaler_dx12.dll
-    // with the build's, choose FSR 4; delete the folder to go back.
-    let own_fsr = own_fidelityfx(dir);
+    // with the build's, choose FSR 4; delete the folder to go back. Only
+    // with FSR 4 chosen: with FSR 3.1 its older FSR 3.1 (3.1.5 where the
+    // bundled one is 3.1.6) went over the bundled one, unsaid.
+    let own_fsr = own_fidelityfx(dir).filter(|_| own_fsr_wanted(c));
     if std::env::var_os("LARP_FSR_PATH").is_none()
         && let Some(own) = &own_fsr
     {
@@ -493,6 +500,7 @@ fn start(window: HWND, jobs: Vec<Job>, c: Choices) {
     std::thread::spawn(move || {
         let (mut code, mut last) = (0u32, Job::Play);
         let mut prep_idx = 0usize;
+        let mut error = None;
         for job in jobs {
             if CANCELLED.load(Ordering::Acquire) {
                 code = CANCELLED_CODE;
@@ -513,7 +521,7 @@ fn start(window: HWND, jobs: Vec<Job>, c: Choices) {
                 }
                 Err(e) => {
                     code = u32::MAX;
-                    window::say(target as HWND, &format!("{e:#}"));
+                    error = Some(format!("{e:#}"));
                     break;
                 }
             }
@@ -521,8 +529,18 @@ fn start(window: HWND, jobs: Vec<Job>, c: Choices) {
         window::progress(target as HWND, None);
         BUSY.store(false, Ordering::Release);
         window::done(target as HWND, code, last);
+        // After the launcher is back and no longer busy: shown before, it
+        // held both until the box was closed (behind a hidden window, for a
+        // game that would not start).
+        if let Some(error) = error {
+            window::say(target as HWND, &error);
+        }
     });
 }
+
+/// Restarts within 20 s of their start, in a row, before the launcher stops
+/// starting the game again.
+const QUICK_RESTARTS: u32 = 3;
 
 /// Whether a finished run asked to start again (`crate::support::restart::AGAIN`).
 fn starts_again(code: u32) -> bool {
@@ -572,7 +590,11 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
         // log) and the settings the game's menu saved meanwhile (`overlay.txt`)
         // read again, so restarting keeps neither the old log nor the old ones.
         let mut next: Option<Choices> = None;
+        // Restarts that came within seconds of their start, in a row: a run
+        // that asks again at once (broken settings, say) would loop for ever.
+        let mut quick = 0u32;
         loop {
+            let began = std::time::Instant::now();
             let c = next.as_ref().unwrap_or(c);
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
@@ -592,6 +614,14 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
             // The in-game menu's "Restart game" leaves this code: start again.
             if !starts_again(code) {
                 return Ok(code);
+            }
+            quick = if began.elapsed() < std::time::Duration::from_secs(20) { quick + 1 } else { 0 };
+            if quick >= QUICK_RESTARTS {
+                anyhow::bail!(
+                    "The game asked to start again {QUICK_RESTARTS} times, each within seconds of starting; it was not started again. \
+                     Its log: {}",
+                    log_path.display()
+                );
             }
             next = Some(kept());
         }
@@ -796,6 +826,16 @@ pub(crate) fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_own_fidelityfx_folder_only_with_fsr_4() {
+        let mut c = Choices { fsr4: false, dlss: false, nvidia: false, ..Choices::default() };
+        assert!(!own_fsr_wanted(&c));
+        c.fsr4 = true;
+        assert!(own_fsr_wanted(&c));
+        (c.nvidia, c.dlss) = (true, true);
+        assert!(!own_fsr_wanted(&c));
+    }
 
     #[test]
     fn only_the_restart_code_starts_the_game_again() {

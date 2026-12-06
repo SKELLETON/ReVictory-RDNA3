@@ -375,6 +375,9 @@ pub(super) fn prompt(
         SendMessageW(edit, EM_SETSEL, 0, -1);
 
         let mut msg = MSG::default();
+        // The launcher's own quit, if it came while the dialog was up: passed
+        // on when it is closed (taken here, the launcher never ended).
+        let mut quit = None;
         while !DIALOG
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -382,7 +385,12 @@ pub(super) fn prompt(
             .is_none_or(|s| s.done)
         {
             let got = GetMessageW(&mut msg, null_mut(), 0, 0);
-            if got <= 0 {
+            if got == 0 {
+                quit = Some(msg.wParam as i32);
+                DestroyWindow(hwnd);
+                break;
+            }
+            if got < 0 {
                 break;
             }
             if msg.message == WM_KEYDOWN && msg.wParam == usize::from(VK_RETURN) {
@@ -404,6 +412,9 @@ pub(super) fn prompt(
         DeleteObject(font_bold);
         EnableWindow(parent, 1);
         SetForegroundWindow(parent);
+        if let Some(code) = quit {
+            PostQuitMessage(code);
+        }
 
         DIALOG
             .lock()

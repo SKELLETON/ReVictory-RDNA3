@@ -1107,6 +1107,16 @@ fn first_inspectable(sub: SettingsSub) -> Option<usize> {
     })
 }
 
+/// [`first_inspectable`] among the widgets shown now: a hidden one (the
+/// FAST switch with the advanced engine options off) is not explained.
+fn first_shown(s: &State, sub: SettingsSub) -> Option<usize> {
+    WIDGETS.iter().enumerate().position(|(_, w)| {
+        w.scope == Scope::Settings(sub)
+            && matches!(w.kind, Kind::Dropdown | Kind::Switch | Kind::Button)
+            && widget_visible(w, s)
+    })
+}
+
 fn upscaler_render_size(profile_idx: usize, (w, h): (u32, u32)) -> Option<(u32, u32)> {
     let scale: f32 = match profile_idx {
         1 => 2.0 / 3.0,
@@ -1342,10 +1352,10 @@ fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileIn
             }
         },
         What::FramegenVersion => match at {
+            // The upscaler stays as chosen: larp's frame generators each
+            // work with each upscaler (this switched FSR to DLSS unasked).
             1..=3 if c.nvidia => {
                 c.dlss_fg = at as u8 + 1;
-                c.dlss = true;
-                c.fsr4 = false;
             }
             _ => {
                 c.dlss_fg = 0;
@@ -3465,12 +3475,12 @@ fn draw_settings(c: &Canvas, s: &State) {
     // Determine active widget for contextual help in the left rail.
     let active_idx = s
         .hot
-        .filter(|&i| WIDGETS[i].scope == Scope::Settings(s.settings_sub))
+        .filter(|&i| WIDGETS[i].scope == Scope::Settings(s.settings_sub) && widget_visible(&WIDGETS[i], s))
         .or_else(|| {
             s.selected
-                .filter(|&i| WIDGETS[i].scope == Scope::Settings(s.settings_sub))
+                .filter(|&i| WIDGETS[i].scope == Scope::Settings(s.settings_sub) && widget_visible(&WIDGETS[i], s))
         })
-        .or_else(|| first_inspectable(s.settings_sub));
+        .or_else(|| first_shown(s, s.settings_sub));
 
     // Draw sub-nav items & visible controls on the active settings sub-tab.
     let mut choices_copy = s.choices.clone();
@@ -3979,7 +3989,7 @@ fn switch_tab(window: HWND, tab: Tab) {
         s.hot_profile_row = None;
         s.open_dropdown = None;
         if tab == Tab::Settings {
-            s.selected = first_inspectable(s.settings_sub);
+            s.selected = first_shown(s, s.settings_sub);
         }
         Some(s.settings_sub)
     })
@@ -4004,7 +4014,7 @@ fn switch_settings_sub(window: HWND, sub: SettingsSub) {
         s.settings_sub = sub;
         s.hot = None;
         s.open_dropdown = None;
-        s.selected = first_inspectable(sub);
+        s.selected = first_shown(s, sub);
         true
     })
     .unwrap_or(false);
@@ -6068,6 +6078,11 @@ mod tests {
             assert_eq!(values(What::FramegenVersion, &nv_fg).1, at);
         }
         assert_eq!(nv_fg.dlss_fg, 4);
+        // DLSS FG leaves an FSR upscaler as it is (larp takes the pair).
+        let mut fsr_fg = nv.clone();
+        choose(What::FsrVersion, 1, &mut fsr_fg);
+        choose(What::FramegenVersion, 2, &mut fsr_fg);
+        assert!(!fsr_fg.dlss && fsr_fg.dlss_fg == 3);
         // Ultra Performance tier renders at 1/3 scale.
         assert_eq!(upscaler_render_size(4, (3840, 2160)), Some((1280, 720)));
         assert_eq!(upscaler_render_size(4, (5120, 2160)), Some((1706, 720)));

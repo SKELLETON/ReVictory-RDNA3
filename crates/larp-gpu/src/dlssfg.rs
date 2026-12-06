@@ -1090,7 +1090,7 @@ impl Presenting {
                 }
                 if crate::rv::panel::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    drawer = crate::rv::panel::draw(host, list, &back, (size[0], size[1]), format, D3D12_RESOURCE_STATE_COPY_DEST);
+                    drawer = crate::rv::panel::draw(host, list, &back, (size[0], size[1]), format, D3D12_RESOURCE_STATE_COPY_DEST, matches!(shown, Shown::Generated(_)));
                 }
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);

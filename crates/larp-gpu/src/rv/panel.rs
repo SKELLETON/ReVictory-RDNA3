@@ -22,6 +22,9 @@ struct Panel {
     painter: Option<Painter>,
     failed: bool,
     primitives: Vec<ClippedPrimitive>,
+    /// The target size the drawer was last laid out for ([`draw`]'s
+    /// `again` paints that layout).
+    laid_for: Option<(u32, u32)>,
     menu: MenuState,
     actions: Vec<Action>,
     stats: Stats,
@@ -108,7 +111,10 @@ pub(crate) fn shown() -> bool {
 
 /// Records the drawer onto `target` (of that size and format, in state
 /// `held`, and left in it), in `list`. Returns what the list uses, which the
-/// caller keeps until it has run; `None` if nothing was drawn.
+/// caller keeps until it has run; `None` if nothing was drawn. `again`: a
+/// picture frame generation made between the title's frames, which gets
+/// the last layout painted as it is (laid out again for each, the drawer
+/// ran its UI two to four times a frame).
 pub(crate) fn draw(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
@@ -116,6 +122,7 @@ pub(crate) fn draw(
     (width, height): (u32, u32),
     format: DXGI_FORMAT,
     held: D3D12_RESOURCE_STATES,
+    again: bool,
 ) -> Option<Vec<ID3D12Resource>> {
     let menu = super::menu_open();
     if !menu && !super::larp_panels::shown() {
@@ -128,6 +135,7 @@ pub(crate) fn draw(
         painter: None,
         failed: false,
         primitives: Vec::new(),
+        laid_for: None,
         menu: MenuState::default(),
         actions: Vec::new(),
         stats: Stats::default(),
@@ -147,6 +155,21 @@ pub(crate) fn draw(
         }
     }
     let pixels_per_point = super::pixels_per_point(height, super::scale());
+    if again && p.laid_for == Some((width, height)) && !p.primitives.is_empty() {
+        let painter = p.painter.as_mut()?;
+        let mut rec = Rec { list, kept: Vec::new() };
+        // SAFETY: an open list; the target is in `held` and goes back to it.
+        unsafe { list.ResourceBarrier(&[transition(target, held, D3D12_RESOURCE_STATE_RENDER_TARGET)]) };
+        if let Err(e) = painter.paint(host, 0, &mut rec, target, format, (width, height), pixels_per_point, &p.primitives) {
+            tracing::warn!(error = %e, "overlay: not drawn; the ReVictory drawer is off for this run");
+            p.failed = true;
+            super::drawer_broken();
+        }
+        // SAFETY: as above.
+        unsafe { list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, held)]) };
+        return Some(rec.kept);
+    }
+    p.laid_for = Some((width, height));
     let ctx = p.ctx.get_or_insert_with(|| {
         let ctx = egui::Context::default();
         ui::apply_style(&ctx);

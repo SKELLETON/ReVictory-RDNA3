@@ -8,6 +8,11 @@
 #            one in this folder's parent)
 # -SeriesS   the title sees an Xbox Series S
 # -SkipIntro skips the starting intro video (-skipToIIS)
+# -OwnFsr    FSR 4 from the game folder's fidelityfx\ (FSR 4 Lite and other own builds), as the
+#            launcher does when FSR 4 is chosen and that folder has FidelityFX's loader
+# Like the launcher, it uses the saves folder chosen there (launcher.txt's data_dir, else ReVictory's
+# data folder), its controls.ini, and leaves the frame cap, upscaler and frame generation changeable in
+# game (LARP_ENV_START_ONLY).
 # -More      further switches, as @{ LARP_UPSCALER = 'fsr'; LARP_FRAME_RATE = '60' }
 # The output goes to %LOCALAPPDATA%\revictory\logs\play.log (written anew each run).
 param(
@@ -15,6 +20,7 @@ param(
     [string] $Program,
     [switch] $SeriesS,
     [switch] $SkipIntro,
+    [switch] $OwnFsr,
     [hashtable] $More = @{}
 )
 $ErrorActionPreference = 'Stop'
@@ -33,13 +39,29 @@ $home_ = Join-Path $env:LOCALAPPDATA 'revictory'
 # Only these switches: none taken over from the shell this is started in.
 Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
 $env:LARP_GAME_DIR = Split-Path -Parent (Resolve-Path $Exe)
+# The saves folder chosen in the launcher (launcher.txt's data_dir), else its default.
 $env:LARP_DATA_DIR = Join-Path $home_ 'data'
+$kept = Join-Path $home_ 'launcher.txt'
+if (Test-Path $kept) {
+    $chosen = Get-Content $kept | Where-Object { $_ -match '^data_dir=(.+)$' } | ForEach-Object { $Matches[1].Trim() } | Select-Object -First 1
+    if ($chosen) { $env:LARP_DATA_DIR = $chosen }
+}
 foreach ($pair in @(@('LARP_FSR_PATH', 'fsr'), @('LARP_DLSS_PATH', 'dlss'))) {
     $dir = Join-Path $here $pair[1]
     if (Test-Path $dir) { Set-Item "env:$($pair[0])" $dir }
 }
+if ($OwnFsr) {
+    $own = Join-Path $env:LARP_GAME_DIR 'fidelityfx'
+    if (-not (Test-Path (Join-Path $own 'amd_fidelityfx_loader_dx12.dll'))) { throw "no FidelityFX loader in $own" }
+    $env:LARP_FSR_PATH = $own
+    $env:LARP_FSR_VERSION = '4'
+}
+# The launcher's key bindings and mouse sensitivity (the game's F10 Controls page saves there too).
+$controls = Join-Path $home_ 'controls.ini'
+if (Test-Path $controls) { $env:LARP_CONTROLS_INI = $controls }
 $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_TRAINER = '1'
+$env:LARP_ENV_START_ONLY = '1'
 foreach ($k in $More.Keys) { Set-Item "env:$k" ([string]$More[$k]) }
 
 $logs = Join-Path $home_ 'logs'
