@@ -174,12 +174,36 @@ All measured on the same route; none helped on this card:
    | Output | Your monitor's resolution (4K, 1440p, 3440×1440, ...) |
    | Frame cap | 60 |
    | Upscaler | Quality or Balanced |
-   | Upscaler engine | FSR 3.1 (lighter on RX 7000) or FSR 4 (sharper) |
+   | Upscaler engine | FSR 3.1 (the default, fastest) or FSR 4 (sharper, about 11% slower on RX 7000) |
    | Frame generation | Off for the lowest input delay; on (FSR 2x) for a smoother picture above ~40 fps |
 
 9. **Press Play.** The first start compiles the game's shaders and pipelines. This can take 20
    to 30 minutes on a cold cache: leave the window open and let it finish. Later starts use
    the cache and reach the menu in a minute or two.
+
+### FSR 3, FSR 4 or FSR 4 Lite?
+
+**FSR 3.1 is the default** on AMD cards; FSR 4 is a choice in the launcher (Upscaler engine).
+
+Measured on the RX 7900 XTX: FSR Balanced, frame generation off, run route, 2 runs each.
+
+| Upscaler | Avg fps | 1% low | Median frame | vs FSR 3.1 |
+|---|---|---|---|---|
+| **FSR 3.1** (default) | **44.8** | **34.2** | 22.4 ms | — |
+| **FSR 4 Lite** (a third-party beta, not included) | **43.6** | 33.7 | 23.0 ms | −2.6% |
+| **FSR 4** (AMD's 4.1.2) | 39.9 | 26.2 | 25.2 ms | −11% |
+
+- **FSR 4** looks better but costs about 11% of your frames on RX 7000, which have no FP8 units.
+- **FSR 4 Lite** looks close to FSR 4 at about FSR 3's cost.
+  - It's a beta by someone else ([fsr4-shader-performance-overrides](https://github.com/zgauthier2000/fsr4-shader-performance-overrides), file `fsr4.1.2-lossy-beta1`), unsigned.
+  - Its picture is not exactly AMD's: thin lines can look dimmer while the camera turns, and fast cars can leave ghosts.
+- **To use FSR 4 Lite:**
+  1. Make a folder named **`fidelityfx`** in your game's folder (beside `game_scarlett_master.exe`).
+  2. Copy into it the files of the **`fsr\`** folder beside `ReVictory-RDNA3.exe`.
+  3. Replace `amd_fidelityfx_upscaler_dx12.dll` with the beta's file.
+  4. In the launcher, choose **Upscaler engine: FSR 4**. The summary then says "FSR 4 (own build)".
+
+  Delete the folder to go back to the bundled FSR.
 
 ### The first hour
 
