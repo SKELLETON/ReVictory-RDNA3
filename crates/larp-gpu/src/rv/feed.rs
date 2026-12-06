@@ -1277,6 +1277,11 @@ pub(crate) fn request_larp_setting(key: &'static str, choice: usize) {
     }
 }
 
+/// Whether the drawer asked for a change not yet taken.
+pub fn larp_setting_requests_waiting() -> bool {
+    !LARP_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
 /// The changes the drawer asked for since the last call.
 pub fn take_larp_setting_requests() -> Vec<(&'static str, usize)> {
     std::mem::take(&mut *LARP_REQUESTS.lock().unwrap_or_else(|e| e.into_inner()))

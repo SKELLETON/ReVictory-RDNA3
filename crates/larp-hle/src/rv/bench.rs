@@ -1250,7 +1250,12 @@ mod title {
             Ok(res) => res,
             Err(_) => {
                 PENDING_GAME_OP.store(false, Relaxed);
-                *PENDING_OP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let untaken = PENDING_OP.lock().unwrap_or_else(|e| e.into_inner()).take().is_some();
+                // The game's update took it already and is running it: its
+                // answer, so the next step doesn't run beside it.
+                if !untaken && let Ok(res) = rx.recv_timeout(Duration::from_secs(5)) {
+                    return res;
+                }
                 Err(format!("timed out after {:.1}s waiting for game update thread", timeout.as_secs_f64()))
             }
         }
@@ -1750,10 +1755,12 @@ mod title {
     /// Fly mode: the position and heading the player is held at, and when it
     /// last moved.
     static FLY: Mutex<Option<(f32, f32, f32, f32, Instant)>> = Mutex::new(None);
-    /// Last non-zero fly speed (for the `F10` toggle hotkey without opening F1).
-    static LAST_FLY_SPEED: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(60);
-    /// Edge-trigger latch for `F10` (fly toggle) and `Ctrl+]` (next saved spot).
-    static HOTKEY_F10_DOWN: AtomicBool = AtomicBool::new(false);
+    /// Farther than this from where fly mode holds the player (metres), the
+    /// game moved them (fly's own steps are at most 4 x 0.1 s x its speed).
+    const FLY_JUMP_M: f32 = 250.0;
+    /// Edge-trigger latch for `Ctrl+]` (next saved spot). (No fly hotkey:
+    /// its `F10` is larp's settings menu key too, so opening the menu also
+    /// flew the player; fly is in the Cheats tab.)
     static HOTKEY_SPOT_DOWN: AtomicBool = AtomicBool::new(false);
     /// Next saved spot index for `Ctrl+]`.
     static NEXT_SPOT_IDX: AtomicUsize = AtomicUsize::new(0);
@@ -1795,6 +1802,13 @@ mod title {
         unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
     }
 
+    /// Whether the tools' keys are the player's: the game's window in front,
+    /// and neither the F1 drawer nor larp's F10 menu open (the arrows and
+    /// Page Up / Down are the menus' then).
+    fn keys_free() -> bool {
+        game_in_front() && !larp_gpu::rv::captured() && !crate::settings::is_open()
+    }
+
     fn game_in_front() -> bool {
         use windows_sys::Win32::System::Threading::GetCurrentProcessId;
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -1833,32 +1847,9 @@ mod title {
                 }));
             }
         }
-        let fly_now = larp_gpu::rv::feed::fly_speed();
-        if fly_now > 0 {
-            LAST_FLY_SPEED.store(fly_now, Relaxed);
-        }
-        if game_in_front() {
+        if keys_free() {
             const VK_CONTROL: i32 = 0x11;
-            const VK_F10: i32 = 0x79;
             const VK_OEM_6: i32 = 0xDD; // ']'
-            let f10 = key_down(VK_F10);
-            if f10 && !HOTKEY_F10_DOWN.swap(true, Relaxed) {
-                let next = if fly_now > 0 { 0 } else { LAST_FLY_SPEED.load(Relaxed).max(10) };
-                larp_gpu::rv::feed::set_fly_speed(next);
-                let msg = if next > 0 {
-                    format!("Fly mode on at {next} m/s (F10).")
-                } else {
-                    "Fly mode off (F10).".to_owned()
-                };
-                tracing::info!("{msg}");
-                larp_gpu::rv::feed::cheat_outcome(
-                    larp_gpu::rv::feed::Cheat::Fly(0),
-                    larp_gpu::rv::feed::Outcome::Applied,
-                    msg,
-                );
-            } else if !f10 {
-                HOTKEY_F10_DOWN.store(false, Relaxed);
-            }
             let next_spot = key_down(VK_CONTROL) && key_down(VK_OEM_6);
             if next_spot && !HOTKEY_SPOT_DOWN.swap(true, Relaxed) {
                 let spots = larp_gpu::rv::feed::bench_spots();
@@ -1884,7 +1875,6 @@ mod title {
                 HOTKEY_SPOT_DOWN.store(false, Relaxed);
             }
         } else {
-            HOTKEY_F10_DOWN.store(false, Relaxed);
             HOTKEY_SPOT_DOWN.store(false, Relaxed);
         }
         let fly = larp_gpu::rv::feed::fly_speed();
@@ -1924,18 +1914,28 @@ mod title {
 
     /// Fly mode: the player held where we keep them; arrow keys move forward,
     /// back and turn, Page Up / Page Down climb and sink, Shift is four times
-    /// as fast (only while the game's window is in front).
+    /// as fast (only while the game's window is in front and no menu is open).
     fn step_fly(base: usize, pose: Option<(WorldPos, bool)>, speed: f32, now: Instant) {
         let mut fly = FLY.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(state) = fly.as_mut() else {
-            if let Some((p, _)) = pose {
-                *fly = Some((p.x, p.y, p.z, p.heading_deg, now));
-            }
+        // No player (a load): hold nothing; the next one is taken where it is.
+        let Some((p, _)) = pose else {
+            *fly = None;
             return;
         };
+        let Some(state) = fly.as_mut() else {
+            *fly = Some((p.x, p.y, p.z, p.heading_deg, now));
+            return;
+        };
+        // The game moved the player far from where we hold them (a respawn,
+        // a load, a cut scene): fly on from there, not back to the old place.
+        let (dx, dy, dz) = (p.x - state.0, p.y - state.1, p.z - state.2);
+        if dx * dx + dy * dy + dz * dz > FLY_JUMP_M * FLY_JUMP_M {
+            *state = (p.x, p.y, p.z, p.heading_deg, now);
+            return;
+        }
         let dt = now.duration_since(state.4).as_secs_f32().clamp(0.0, 0.1);
         state.4 = now;
-        if game_in_front() {
+        if keys_free() {
             const VK_SHIFT: i32 = 0x10;
             const VK_PRIOR: i32 = 0x21;
             const VK_NEXT: i32 = 0x22;

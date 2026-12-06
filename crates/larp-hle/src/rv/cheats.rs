@@ -1185,6 +1185,12 @@ static GOD_REFILLS: AtomicU64 = AtomicU64::new(0);
 static GOD_LOGGED: AtomicU64 = AtomicU64::new(0);
 /// Entity ID of the last vehicle we spawned (for Warp / Delete).
 static LAST_SPAWNED_VEH_ID: AtomicU32 = AtomicU32::new(0);
+/// That vehicle's address and its model's when it was made: an id the game
+/// gave to something else since (after a load) resolves to another.
+static LAST_SPAWNED_VEH: AtomicUsize = AtomicUsize::new(0);
+static LAST_SPAWNED_VEH_MODEL: AtomicUsize = AtomicUsize::new(0);
+/// The weather the tab locked, as its index + 1; 0: none.
+static TAB_WEATHER_LOCK: AtomicU32 = AtomicU32::new(0);
 /// Catalog refresh state: tracks last discovered ped model hash & count.
 static CATALOGS_LOADED: AtomicBool = AtomicBool::new(false);
 static LAST_CATALOG_CHECK_MS: AtomicU64 = AtomicU64::new(0);
@@ -1350,6 +1356,24 @@ fn point(on_update: bool) {
         }
         if AIM_ASSIST.swap(false, Relaxed) {
             feed::set_aim_assist(false);
+            turned_off = true;
+        }
+        // The clock and the weather the tab held: the game's own again.
+        let base = BASE.load(Relaxed);
+        let ok = |c: Cheat| base != 0 && ALLOWED.get().is_some_and(|a| is_allowed(a, c).is_ok());
+        if feed::freeze_time() {
+            if ok(Cheat::FreezeTime(false)) {
+                let _ = freeze_time(base, false);
+            } else {
+                feed::set_freeze_time(false);
+            }
+            turned_off = true;
+        }
+        // (A call into the game's weather: on its update only.)
+        if on_update && let w @ 1.. = TAB_WEATHER_LOCK.swap(0, Relaxed) {
+            if ok(Cheat::SetWeather { index: w - 1, lock: false }) {
+                let _ = set_weather_immediate(base, w - 1, false);
+            }
             turned_off = true;
         }
         if ONE_SHOT_MODE.swap(0, Relaxed) != 0 {
@@ -2536,6 +2560,8 @@ fn set_weather_immediate(base: usize, index: u32, lock: bool) -> Result<String, 
     type SetImmediate = unsafe extern "system" fn(u32, u32);
     // SAFETY: verified at load; flags bit 0 = lock weather.
     unsafe { game::<SetImmediate>(base, WEATHER_SET_IMMEDIATE)(index, u32::from(lock)) };
+    // Held by us (index + 1), to let go of when the Cheats tab is turned off.
+    TAB_WEATHER_LOCK.store(if lock { index + 1 } else { 0 }, Relaxed);
     refresh_weather_catalog(base);
     let label = feed::weathers()
         .entries
@@ -2614,6 +2640,8 @@ extern "system" fn on_vehicle_spawned(capture: *const u32, _req_id: i32, vehicle
         let base = BASE.load(Relaxed);
         let warp_in = !capture.is_null() && unsafe { *capture } != 0;
         if let Some(id) = peek(vehicle + ENTITY_ID, 4) {
+            LAST_SPAWNED_VEH.store(vehicle, Relaxed);
+            LAST_SPAWNED_VEH_MODEL.store(peek(vehicle + 0x20, 8).unwrap_or(0) as usize, Relaxed);
             LAST_SPAWNED_VEH_ID.store(id as u32, Relaxed);
         }
         // Guarantee the vehicle is NOT frozen (`entity + 0xe8` bit 0).
@@ -2842,15 +2870,33 @@ fn flip_vehicle(base: usize) -> Result<String, String> {
     Ok("Flipped vehicle upright.".to_owned())
 }
 
+/// The vehicle spawned last, if it is still the one we made (`None`, and
+/// forgotten, once its id resolves to nothing or to something else).
+fn last_spawned_vehicle(base: usize) -> Option<usize> {
+    let id = LAST_SPAWNED_VEH_ID.load(Relaxed);
+    if id == 0 {
+        return None;
+    }
+    // SAFETY: `RESOLVE_ENTITY_ID` is byte-verified at load; on the game's update.
+    let vehicle = unsafe { game::<EntityToComponent>(base, RESOLVE_ENTITY_ID)(id) };
+    let same = vehicle != 0
+        && vehicle == LAST_SPAWNED_VEH.load(Relaxed)
+        && peek(vehicle + 0x20, 8).unwrap_or(0) as usize == LAST_SPAWNED_VEH_MODEL.load(Relaxed);
+    if !same {
+        LAST_SPAWNED_VEH_ID.store(0, Relaxed);
+        return None;
+    }
+    Some(vehicle)
+}
+
 fn delete_vehicle(base: usize) -> Result<String, String> {
     let mut vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
     let mut label = "current vehicle";
-    if vehicle == 0 {
-        let last_id = LAST_SPAWNED_VEH_ID.load(Relaxed);
-        if last_id != 0 {
-            vehicle = unsafe { game::<EntityToComponent>(base, RESOLVE_ENTITY_ID)(last_id) };
-            label = "last spawned vehicle";
-        }
+    if vehicle == 0
+        && let Some(last) = last_spawned_vehicle(base)
+    {
+        vehicle = last;
+        label = "last spawned vehicle";
     }
     if vehicle == 0 {
         return Err("No current or last spawned vehicle to delete.".to_owned());
@@ -2864,15 +2910,12 @@ fn delete_vehicle(base: usize) -> Result<String, String> {
 }
 
 fn warp_into_last_vehicle(base: usize, ped: usize) -> Result<String, String> {
-    let last_id = LAST_SPAWNED_VEH_ID.load(Relaxed);
-    if last_id == 0 {
+    if LAST_SPAWNED_VEH_ID.load(Relaxed) == 0 {
         return Err("No spawned vehicle recorded yet.".to_owned());
     }
-    let vehicle = unsafe { game::<EntityToComponent>(base, RESOLVE_ENTITY_ID)(last_id) };
-    if vehicle == 0 {
-        LAST_SPAWNED_VEH_ID.store(0, Relaxed);
+    let Some(vehicle) = last_spawned_vehicle(base) else {
         return Err("Last spawned vehicle no longer exists.".to_owned());
-    }
+    };
     type WarpSeat = unsafe extern "system" fn(usize, usize, u8, i32);
     unsafe { game::<WarpSeat>(base, WARP_PED_INTO_VEHICLE)(ped, vehicle, 0, 0) };
     Ok("Seated in last spawned vehicle.".to_owned())

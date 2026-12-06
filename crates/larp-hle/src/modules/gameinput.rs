@@ -768,8 +768,11 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         // (And while ReVictory's F1 drawer has them, `larp_gpu::rv`.)
-        let blocked =
-            menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input() || larp_gpu::rv::captured();
+        // While the drawer has them, larp's F10 menu sees none of them either
+        // (what was typed in the drawer moved and toggled that menu too).
+        let blocked = larp_gpu::rv::captured()
+            || menu_input(&pads, &keys)
+            || larp_gpu::pipeline::holding_input();
         // ReVictory's F1 drawer's Settings tab: its changes, and the options
         // while it is open (`crate::settings::rv_sync`).
         crate::settings::rv_sync();

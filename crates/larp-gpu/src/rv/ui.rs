@@ -2142,7 +2142,7 @@ fn bench_tools(
             }
         });
         ui.label(
-            RichText::new("Fly (F10): Up/Down move, Left/Right turn, PgUp/PgDn altitude, Shift x4. Ctrl+] cycles spots.")
+            RichText::new("Fly: Up/Down move, Left/Right turn, PgUp/PgDn altitude, Shift x4. Ctrl+] cycles spots.")
                 .size(10.5)
                 .color(DIM),
         );

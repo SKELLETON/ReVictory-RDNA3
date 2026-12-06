@@ -36,7 +36,14 @@ impl Rec<'_> {
 
 const SOURCE: &str = r#"
 #define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, visibility=SHADER_VISIBILITY_PIXEL)"
-cbuffer Screen : register(b0) { float2 size; uint linear_out; uint unused; };
+cbuffer Screen : register(b0) { float2 size; uint linear_out; float pq_paper_white; };
+static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
+static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
+static const float3x3 BT709_TO_BT2020 = {
+    0.6274039, 0.3292830, 0.0433131,
+    0.0690973, 0.9195404, 0.0113623,
+    0.0163914, 0.0880133, 0.8955953,
+};
 Texture2D<float4> image : register(t0);
 SamplerState smooth_ : register(s0);
 struct In { float2 at : POSITION; float2 uv : TEXCOORD0; float4 color : COLOR0; };
@@ -56,6 +63,13 @@ float3 linear_from_gamma(float3 c) {
 float4 ps(V v) : SV_Target {
     float4 c = v.color * image.Sample(smooth_, v.uv);
     if (linear_out != 0 && c.a > 0.0) c.rgb = linear_from_gamma(saturate(c.rgb / c.a)) * c.a;
+    // An HDR10 target (PQ, BT.2020), as larp's own panel draws on it
+    // (`overlay.rs`): at paper white, not at the format's full 10,000 nits.
+    if (pq_paper_white > 0.0 && c.a > 0.0) {
+        float3 l = mul(BT709_TO_BT2020, pow(saturate(c.rgb / c.a), 2.2)) * (pq_paper_white / 10000.0);
+        float3 q = pow(saturate(l), PQ_M1);
+        c.rgb = pow((PQ_C1 + PQ_C2 * q) / (1 + PQ_C3 * q), PQ_M2) * c.a;
+    }
     return c;
 }
 "#;
@@ -554,7 +568,12 @@ impl Painter {
             points[0].to_bits(),
             points[1].to_bits(),
             u32::from(linear(format)),
-            0,
+            // HDR10: its paper white (as larp's panel, `overlay.rs`); 0: none.
+            if format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active() {
+                crate::hdr::paper_white().to_bits()
+            } else {
+                0
+            },
         ];
         let l = list.list;
         // SAFETY: an open list; live resources it keeps; views made for
@@ -607,5 +626,18 @@ impl Painter {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The drawer's shader compiles (it is compiled only in game otherwise,
+    /// and a failure there leaves the drawer undrawn).
+    #[test]
+    fn shader_compiles() {
+        compile(s!("vs"), s!("vs_5_1")).expect("vs");
+        compile(s!("ps"), s!("ps_5_1")).expect("ps");
     }
 }

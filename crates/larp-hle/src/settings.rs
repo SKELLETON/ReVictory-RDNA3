@@ -953,13 +953,15 @@ fn thread() -> String {
 pub fn rv_sync() {
     use std::time::{Duration, Instant};
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let requests = larp_gpu::rv::feed::take_larp_setting_requests();
     let wanted = larp_gpu::rv::feed::larp_settings_wanted();
-    if requests.is_empty() && !wanted {
+    if !wanted && !larp_gpu::rv::feed::larp_setting_requests_waiting() {
         return;
     }
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    // Not loaded yet: the drawer's changes wait for it (taken here, they
+    // were lost).
     let Some(s) = guard.as_mut() else { return };
+    let requests = larp_gpu::rv::feed::take_larp_setting_requests();
     let changed = !requests.is_empty();
     for (key, choice) in requests {
         if let Some(o) = s.opts.iter().position(|o| o.def.key == key && o.env.is_none()) {
