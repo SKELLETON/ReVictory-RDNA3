@@ -1363,11 +1363,12 @@ fn next() -> Arc<Pending> {
     loop {
         memory_line(&queue);
         if braking(&queue) {
-            // Nothing taken while waiting: a draw that asks meanwhile is
-            // made at once (`braking` is false then).
-            drop(queue);
-            std::thread::sleep(Duration::from_millis(250));
-            queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            // Nothing taken while waiting. A draw that asks meanwhile wakes
+            // a worker (`start` notifies), and `braking` is false then.
+            queue = AVAILABLE
+                .wait_timeout(queue, Duration::from_millis(250))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
             continue;
         }
         if let Some(p) = queue.pop() {
@@ -1388,52 +1389,89 @@ const BRAKE_LOW: u64 = 6 << 30;
 const BRAKE_HIGH: u64 = 10 << 30;
 const BRAKE_FOR: Duration = Duration::from_secs(60);
 
-/// Since when the workers brake (`None`: they don't), and whether that
-/// time ran out (they go on until enough is left again).
-static BRAKE: Mutex<(Option<Instant>, bool)> = Mutex::new((None, false));
+/// The brake: since when it holds (`None`: it doesn't), and whether that
+/// time ran out (the workers go on until enough is left again).
+type Brake = (Option<Instant>, bool);
+static BRAKE: Mutex<Brake> = Mutex::new((None, false));
 
-fn braking(queue: &Queue) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("LARP_PIPELINE_COMMIT_BRAKE").is_none_or(|v| v != "0")) {
-        return false;
-    }
-    let asked = queue.requested.iter().any(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-    if asked || queue.queued.is_empty() {
-        return false;
-    }
-    let Some(left) = crate::commit::commit_left() else { return false };
-    let mut brake = BRAKE.lock().unwrap_or_else(|e| e.into_inner());
-    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-    match *brake {
-        (None, _) if left < BRAKE_LOW => {
-            *brake = (Some(Instant::now()), false);
-            tracing::warn!(
-                "host pipeline workers: {:.1} GB is left to commit on this PC; they make only what draws ask for until {:.0} GB                  is again, at most {} s. If it stays this low, close the game: the pipelines made so far are on disk                  (LARP_PIPELINE_COMMIT_BRAKE=0 turns this off)",
-                gib(left),
-                gib(BRAKE_HIGH),
-                BRAKE_FOR.as_secs(),
-            );
-            true
-        }
-        (None, _) => false,
+/// What a step of the brake did, for the log.
+#[derive(Debug, PartialEq)]
+enum BrakeEvent {
+    None,
+    Started,
+    Released { held: Duration, gave_up: bool },
+    GaveUp,
+}
+
+/// One step of the brake at `now` with `left` to commit: its next state,
+/// whether the workers wait, and what changed.
+fn brake_step(state: Brake, left: u64, now: Instant) -> (Brake, bool, BrakeEvent) {
+    match state {
+        (None, _) if left < BRAKE_LOW => ((Some(now), false), true, BrakeEvent::Started),
+        (None, _) => (state, false, BrakeEvent::None),
         (Some(since), gave_up) if left >= BRAKE_HIGH => {
-            *brake = (None, false);
-            if !gave_up {
-                tracing::info!(seconds = since.elapsed().as_secs_f32(), "host pipeline workers: enough is left to commit again; they go on");
-            }
-            false
+            ((None, false), false, BrakeEvent::Released { held: now.saturating_duration_since(since), gave_up })
         }
-        (Some(_), true) => false,
-        (Some(since), false) if since.elapsed() >= BRAKE_FOR => {
-            brake.1 = true;
-            tracing::warn!(left_gb = gib(left), "host pipeline workers: still little left to commit after the brake's time; they go on");
-            false
+        (Some(_), true) => (state, false, BrakeEvent::None),
+        (Some(since), false) if now.saturating_duration_since(since) >= BRAKE_FOR => {
+            ((Some(since), true), false, BrakeEvent::GaveUp)
         }
-        (Some(_), false) => true,
+        (Some(_), false) => (state, true, BrakeEvent::None),
     }
 }
 
-/// ReVictory (issue #97): every 30 s while pipelines wait to be made, one
+/// The commit left, looked at no more than once a second: [`braking`] runs
+/// under the queue's lock, which the title's threads take too.
+fn commit_left_now() -> Option<u64> {
+    static LAST: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, left)) = *last
+        && at.elapsed() < Duration::from_secs(1)
+    {
+        return left;
+    }
+    let left = crate::commit::commit_left();
+    *last = Some((Instant::now(), left));
+    left
+}
+
+fn braking(queue: &Queue) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_PIPELINE_COMMIT_BRAKE").is_none_or(|v| v != "0"))
+        || queue.queued.is_empty()
+    {
+        return false;
+    }
+    let Some(left) = commit_left_now() else { return false };
+    let mut brake = BRAKE.lock().unwrap_or_else(|e| e.into_inner());
+    let (next, waits, event) = brake_step(*brake, left, Instant::now());
+    *brake = next;
+    drop(brake);
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    match event {
+        BrakeEvent::Started => tracing::warn!(
+            "host pipeline workers: {:.1} GB is left to commit on this PC; they make only what draws ask for until \
+             {:.0} GB is again, at most {} s. If it stays this low, close the game: the pipelines made so far are on \
+             disk (LARP_PIPELINE_COMMIT_BRAKE=0 turns this off)",
+            gib(left),
+            gib(BRAKE_HIGH),
+            BRAKE_FOR.as_secs(),
+        ),
+        BrakeEvent::Released { held, gave_up: false } => tracing::info!(
+            seconds = held.as_secs_f32(),
+            "host pipeline workers: enough is left to commit again; they go on"
+        ),
+        BrakeEvent::GaveUp => tracing::warn!(
+            left_gb = gib(left),
+            "host pipeline workers: still little left to commit after the brake's time; they go on"
+        ),
+        BrakeEvent::Released { gave_up: true, .. } | BrakeEvent::None => {}
+    }
+    // Only now, while it would hold, the walk of what draws asked for.
+    waits && !queue.requested.iter().any(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+}
+
+// ReVictory (issue #97): every 30 s while pipelines wait to be made, one
 /// line of how many and of the commit left, so a run that runs out shows
 /// when.
 fn memory_line(queue: &Queue) {
@@ -1639,6 +1677,31 @@ fn preload_done(made: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_brake_holds_below_low_until_high_or_its_time() {
+        const GIB: u64 = 1 << 30;
+        let t0 = Instant::now();
+        // Enough left: nothing.
+        assert_eq!(brake_step((None, false), 8 * GIB, t0), ((None, false), false, BrakeEvent::None));
+        // Below 6 GB: it holds.
+        let (s, waits, e) = brake_step((None, false), 5 * GIB, t0);
+        assert_eq!((s, waits, e), ((Some(t0), false), true, BrakeEvent::Started));
+        // Between the two marks: still holds.
+        assert!(brake_step(s, 8 * GIB, t0 + Duration::from_secs(5)).1);
+        // 10 GB again: let go.
+        let (s2, waits, e) = brake_step(s, 10 * GIB, t0 + Duration::from_secs(5));
+        assert_eq!((s2, waits), ((None, false), false));
+        assert_eq!(e, BrakeEvent::Released { held: Duration::from_secs(5), gave_up: false });
+        // Its time out: the workers go on, and stay on while it is low.
+        let late = t0 + BRAKE_FOR;
+        let (s3, waits, e) = brake_step(s, 5 * GIB, late);
+        assert_eq!((s3, waits, e), ((Some(t0), true), false, BrakeEvent::GaveUp));
+        assert!(!brake_step(s3, 1, late + Duration::from_secs(30)).1);
+        // Until enough is left: then a new low holds again.
+        let (s4, ..) = brake_step(s3, 10 * GIB, late);
+        assert!(brake_step(s4, 5 * GIB, late).1);
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {

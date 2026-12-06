@@ -13,7 +13,8 @@
 //! first draw finds them made; the rest are released as before, which keeps
 //! the memory larp's release saves for the pipelines no session draws with.
 //!
-//! A pipeline no run drew with for [`KEEP_RUNS`] runs leaves the list (the
+//! A pipeline no run drew with for [`KEEP_RUNS`] runs leaves the list
+//! (`LARP_USED_PIPELINES_KEEP_RUNS` sets how many; `0`: none leaves) (the
 //! list only grew before: every place ever visited was made and kept at
 //! every start, the start's time and memory growing with it). Its next draw
 //! makes it once and lists it again.
@@ -60,17 +61,24 @@ pub(crate) fn note(key: &str) {
     });
 }
 
-/// The keys earlier runs drew with, within the last [`KEEP_RUNS`] (read
+///// Held over every read and write of the file ([`listed`]'s rewrite,
+/// [`save`]'s append): an append between the rewrite's read and its rename
+/// would be lost. Apart from [`USED`], which draws take ([`note`]).
+static FILE_LOCK: Mutex<()> = Mutex::new(());
+
+/// The keys earlier runs drew with, within the last [`keep_runs`] (read
 /// once, at the start's queueing); the file is written anew with them only.
 pub(crate) fn listed() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else {
         return HashSet::new();
     };
     let path = dir.join(FILE);
+    let _file = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let lines = text.lines().filter(|l| !l.trim().is_empty()).count();
     let last = parse(&text);
-    let (run, kept) = keep(&last);
+    let runs = keep_runs();
+    let (run, kept) = keep(&last, runs);
     with(|u| u.run = run);
     let dropped = last.len() - kept.len();
     // Also when it holds a key twice: each run appends the ones it drew.
@@ -80,12 +88,26 @@ pub(crate) fn listed() -> HashSet<String> {
         let text: String = kept.iter().map(|(k, r)| format!("{k}\t{r}\n")).collect();
         let fresh = path.with_extension("txt.new");
         match std::fs::write(&fresh, text).and_then(|()| std::fs::rename(&fresh, &path)) {
-            Ok(()) if dropped > 0 => tracing::info!(kept = kept.len(), dropped, runs = KEEP_RUNS, "pipelines drawn with: those no run drew with lately left the list"),
+            Ok(()) if dropped > 0 => tracing::info!(
+                kept = kept.len(),
+                dropped,
+                runs,
+                "pipelines drawn with: those no run drew with lately left the list (LARP_USED_PIPELINES_KEEP_RUNS)"
+            ),
             Ok(()) => {}
             Err(e) => tracing::warn!(error = %e, "pipelines drawn with: the list was not shortened"),
         }
     }
     kept.into_keys().collect()
+}
+
+/// Runs a listed pipeline stays listed without being drawn with
+/// (`LARP_USED_PIPELINES_KEEP_RUNS`, default [`KEEP_RUNS`]; `0`: all stay).
+fn keep_runs() -> u64 {
+    std::env::var("LARP_USED_PIPELINES_KEEP_RUNS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(KEEP_RUNS)
 }
 
 /// The keys in the file's text with the run that last drew with each: one
@@ -103,28 +125,35 @@ fn parse(text: &str) -> HashMap<String, u64> {
     keys
 }
 
-/// This run's number, and the keys drawn with in the last [`KEEP_RUNS`].
-fn keep(last: &HashMap<String, u64>) -> (u64, HashMap<String, u64>) {
+/// This run's number, and the keys drawn with in the last `runs` (`0`:
+/// all of them).
+fn keep(last: &HashMap<String, u64>, runs: u64) -> (u64, HashMap<String, u64>) {
     let run = last.values().copied().max().unwrap_or(0) + 1;
     let kept = last
         .iter()
-        .filter(|(_, r)| run - **r <= KEEP_RUNS)
+        .filter(|(_, r)| runs == 0 || run - **r <= runs)
         .map(|(k, r)| (k.clone(), *r))
         .collect();
     (run, kept)
 }
 
-/// Whether keys noted since the last save wait for one.
+/// Whether keys noted since the last save wait for one (and can have it:
+/// not before [`listed`] numbered this run).
 pub(crate) fn waiting() -> bool {
-    with(|u| !u.fresh.is_empty())
+    with(|u| u.run != 0 && !u.fresh.is_empty())
 }
 
-/// Appends the keys noted since the last save, with this run's number.
+/// Appends the keys noted since the last save, with this run's number;
+/// none before [`listed`] numbered the run (they would be written as an
+/// old run's, and left out of the list at once).
 pub(crate) fn save() {
     let Some(dir) = super::blobs::dir() else {
         return;
     };
-    let (fresh, run) = with(|u| (std::mem::take(&mut u.fresh), u.run.max(1)));
+    let _file = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((fresh, run)) = with(|u| (u.run != 0).then(|| (std::mem::take(&mut u.fresh), u.run))) else {
+        return;
+    };
     if fresh.is_empty() {
         return;
     }
@@ -142,10 +171,7 @@ pub(crate) fn save() {
             )
         });
     match written {
-        Ok(()) => tracing::debug!(
-            new = fresh.len(),
-            "pipelines drawn with: listed for the next start"
-        ),
+        Ok(()) => tracing::debug!(new = fresh.len(), "pipelines drawn with: listed for the next start"),
         Err(e) => {
             tracing::warn!(error = %e, "pipelines drawn with: not saved");
             with(|u| u.fresh.extend(fresh));
@@ -168,13 +194,15 @@ mod tests {
     #[test]
     fn a_pipeline_not_drawn_for_keep_runs_leaves_the_list() {
         // Keys of earlier builds (run 0) stay until ten runs pass.
-        let (run, kept) = keep(&parse("old\n"));
+        let (run, kept) = keep(&parse("old\n"), KEEP_RUNS);
         assert_eq!((run, kept.len()), (1, 1));
         let last = parse(&format!("old\nlate\t{KEEP_RUNS}\nnew\t{}\n", KEEP_RUNS + 1));
-        let (run, kept) = keep(&last);
+        let (run, kept) = keep(&last, KEEP_RUNS);
         assert_eq!(run, KEEP_RUNS + 2);
         assert!(!kept.contains_key("old"));
         assert!(kept.contains_key("late") && kept.contains_key("new"));
-        assert_eq!(keep(&HashMap::new()).0, 1);
+        assert_eq!(keep(&HashMap::new(), KEEP_RUNS).0, 1);
+        // 0: every key stays.
+        assert_eq!(keep(&last, 0).1.len(), 3);
     }
 }

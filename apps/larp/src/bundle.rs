@@ -71,7 +71,7 @@ pub fn extract() {
     let (old_all, recorded) = read_stamp(&old);
     let unchanged = |file: &Bundled| {
         recorded.get(file.path).is_some_and(|r| {
-            (r.hash == file.hash || r.by_hand) && seen(&dir.join(file.path)).is_some_and(|s| s == (r.len, r.time))
+            (r.hash == file.hash || (r.by_hand && keep_replaced())) && seen(&dir.join(file.path)).is_some_and(|s| s == (r.len, r.time))
         })
     };
     if old_all == stamp_text && BUNDLED.iter().all(unchanged) {
@@ -83,7 +83,8 @@ pub fn extract() {
     let mut lines = Vec::new();
     for file in BUNDLED {
         let path = dir.join(file.path);
-        let have = std::fs::read(&path).ok().map(|b| *blake3::hash(&b).as_bytes());
+        let bytes = std::fs::read(&path).ok();
+        let have = bytes.as_deref().map(|b| *blake3::hash(b).as_bytes());
         if have == Some(file.hash) {
             if let Some((len, time)) = seen(&path) {
                 lines.push(stamp_line(file.path, len, time, &file.hash, false));
@@ -92,7 +93,10 @@ pub fn extract() {
         }
         // Put there by hand: not what was packed, nor what was written last
         // (or one kept as put there by hand before, swapped again or not).
-        let by_hand = replaceable(file.path)
+        // A damaged file is not one: only a whole Windows DLL is kept.
+        let by_hand = keep_replaced()
+            && replaceable(file.path)
+            && bytes.as_deref().is_some_and(whole_pe)
             && have.is_some_and(|h| recorded.get(file.path).is_some_and(|r| r.by_hand || r.hash != h));
         if by_hand {
             kept += 1;
@@ -173,6 +177,41 @@ fn seen(path: &std::path::Path) -> Option<(u64, u64)> {
     Some((m.len(), time))
 }
 
+/// Whether DLLs replaced by hand are kept (`LARP_BUNDLE_KEEP_REPLACED`;
+/// `0`: the packed ones are always written back).
+fn keep_replaced() -> bool {
+    std::env::var_os("LARP_BUNDLE_KEEP_REPLACED").is_none_or(|v| v != "0")
+}
+
+/// Whether `bytes` are a whole PE image: the DOS header, the PE signature
+/// where it points, and every section's raw data inside the file (a file
+/// cut short or overwritten in part fails one of these).
+fn whole_pe(bytes: &[u8]) -> bool {
+    let u16_at = |o: usize| bytes.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| bytes.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let check = || -> Option<bool> {
+        if bytes.get(..2)? != b"MZ" {
+            return Some(false);
+        }
+        let pe = u32_at(0x3c)? as usize;
+        if bytes.get(pe..pe + 4)? != b"PE\0\0" {
+            return Some(false);
+        }
+        let sections = usize::from(u16_at(pe + 6)?);
+        let optional = usize::from(u16_at(pe + 20)?);
+        let table = pe + 24 + optional;
+        for i in 0..sections {
+            let s = table + i * 40;
+            let (size, at) = (u32_at(s + 16)? as usize, u32_at(s + 20)? as usize);
+            if size > 0 && at.checked_add(size)? > bytes.len() {
+                return Some(false);
+            }
+        }
+        Some(sections > 0)
+    };
+    check().unwrap_or(false)
+}
+
 /// Whether a file of this folder may be replaced by hand (DLSS's and
 /// FidelityFX's DLLs, which players swap for newer ones); the Agility
 /// runtime and the replacement shaders must be the packed ones.
@@ -195,6 +234,34 @@ mod tests {
         assert_eq!((r.len, r.time, r.hash, r.by_hand), (10, 20, h, true));
         // A stamp of earlier builds: the hash alone.
         assert!(read_stamp("abc").1.is_empty());
+    }
+
+    /// A small PE image: DOS header, PE signature at 0x40, one section of
+    /// 0x20 bytes at 0x100.
+    fn tiny_pe() -> Vec<u8> {
+        let mut b = vec![0u8; 0x120];
+        b[..2].copy_from_slice(b"MZ");
+        b[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        b[0x40..0x44].copy_from_slice(b"PE\0\0");
+        b[0x46..0x48].copy_from_slice(&1u16.to_le_bytes()); // sections
+        b[0x54..0x56].copy_from_slice(&0u16.to_le_bytes()); // optional header size
+        let s = 0x40 + 24;
+        b[s + 16..s + 20].copy_from_slice(&0x20u32.to_le_bytes());
+        b[s + 20..s + 24].copy_from_slice(&0x100u32.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn only_a_whole_pe_counts_as_replaced_by_hand() {
+        let pe = tiny_pe();
+        assert!(whole_pe(&pe));
+        // Cut short: its section's data is past the end.
+        assert!(!whole_pe(&pe[..0x110]));
+        // Not a PE at all.
+        assert!(!whole_pe(b"hand"));
+        let mut bad = pe.clone();
+        bad[0x40] = b'X';
+        assert!(!whole_pe(&bad));
     }
 
     #[test]
