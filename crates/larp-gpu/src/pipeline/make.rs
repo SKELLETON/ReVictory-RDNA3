@@ -1361,11 +1361,98 @@ fn start(p: &Arc<Pending>, priority: u8) {
 fn next() -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
+        memory_line(&queue);
+        if braking(&queue) {
+            // Nothing taken while waiting: a draw that asks meanwhile is
+            // made at once (`braking` is false then).
+            drop(queue);
+            std::thread::sleep(Duration::from_millis(250));
+            queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
         if let Some(p) = queue.pop() {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+/// ReVictory (issue #97: an RTX 5080's run committed ~120 GB while the
+/// pipelines were made at the start, then a failed allocation ended it):
+/// the workers take no pipeline only queued (none a draw asked for) while
+/// less than [`BRAKE_LOW`] is left to commit on the PC (page-file growth
+/// counted, `crate::commit`), until [`BRAKE_HIGH`] is again, for at most
+/// [`BRAKE_FOR`] a time. What is made is on disk: a start after a stop goes
+/// on from there. `LARP_PIPELINE_COMMIT_BRAKE=0` turns it off.
+const BRAKE_LOW: u64 = 6 << 30;
+const BRAKE_HIGH: u64 = 10 << 30;
+const BRAKE_FOR: Duration = Duration::from_secs(60);
+
+/// Since when the workers brake (`None`: they don't), and whether that
+/// time ran out (they go on until enough is left again).
+static BRAKE: Mutex<(Option<Instant>, bool)> = Mutex::new((None, false));
+
+fn braking(queue: &Queue) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_PIPELINE_COMMIT_BRAKE").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    let asked = queue.requested.iter().any(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+    if asked || queue.queued.is_empty() {
+        return false;
+    }
+    let Some(left) = crate::commit::commit_left() else { return false };
+    let mut brake = BRAKE.lock().unwrap_or_else(|e| e.into_inner());
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    match *brake {
+        (None, _) if left < BRAKE_LOW => {
+            *brake = (Some(Instant::now()), false);
+            tracing::warn!(
+                "host pipeline workers: {:.1} GB is left to commit on this PC; they make only what draws ask for until {:.0} GB                  is again, at most {} s. If it stays this low, close the game: the pipelines made so far are on disk                  (LARP_PIPELINE_COMMIT_BRAKE=0 turns this off)",
+                gib(left),
+                gib(BRAKE_HIGH),
+                BRAKE_FOR.as_secs(),
+            );
+            true
+        }
+        (None, _) => false,
+        (Some(since), gave_up) if left >= BRAKE_HIGH => {
+            *brake = (None, false);
+            if !gave_up {
+                tracing::info!(seconds = since.elapsed().as_secs_f32(), "host pipeline workers: enough is left to commit again; they go on");
+            }
+            false
+        }
+        (Some(_), true) => false,
+        (Some(since), false) if since.elapsed() >= BRAKE_FOR => {
+            brake.1 = true;
+            tracing::warn!(left_gb = gib(left), "host pipeline workers: still little left to commit after the brake's time; they go on");
+            false
+        }
+        (Some(_), false) => true,
+    }
+}
+
+/// ReVictory (issue #97): every 30 s while pipelines wait to be made, one
+/// line of how many and of the commit left, so a run that runs out shows
+/// when.
+fn memory_line(queue: &Queue) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static START: OnceLock<Instant> = OnceLock::new();
+    if queue.queued.is_empty() && queue.requested.is_empty() {
+        return;
+    }
+    let now = START.get_or_init(Instant::now).elapsed().as_secs() + 1;
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 30 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    tracing::info!(
+        "host pipeline workers: {} wait; {:.1} GB left to commit on this PC",
+        WAITING.load(Ordering::Relaxed),
+        crate::commit::commit_left().map_or(f64::NAN, gib),
+    );
 }
 
 /// How many workers make pipelines: three quarters of the logical

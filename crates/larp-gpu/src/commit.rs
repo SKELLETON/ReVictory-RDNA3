@@ -93,9 +93,11 @@ fn parse_page_files<'a>(entries: impl IntoIterator<Item = &'a str>) -> Vec<PageF
 
 /// How far the page files can still grow, in bytes, given the PC's memory
 /// and today's commit limit (`total_commit`, memory plus page files):
-/// system-managed files up to three times the memory (Windows' own rule),
-/// others up to their maximum, either no further than the free space of
-/// their drive less 1 GiB. Looked at once every ten seconds.
+/// system-managed files up to three times the memory but no more than an
+/// eighth of their drive (Windows' own rule: the first alone counted the
+/// growth of a 64 GB PC's page file on a 256 GB drive as 192 GB), others up
+/// to their maximum, either no further than the free space of their drive
+/// less 1 GiB. Looked at once every ten seconds.
 fn page_file_growth(phys: u64, total_commit: u64) -> u64 {
     static CACHE: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -106,28 +108,34 @@ fn page_file_growth(phys: u64, total_commit: u64) -> u64 {
     }
     let files = parse_page_files(read_paging_files().iter().map(String::as_str));
     let grow = growth(&files, phys, total_commit, |letter| {
-        drive_free(letter).unwrap_or(0)
+        drive_space(letter).unwrap_or((0, 0))
     });
     *cache = Some((Instant::now(), grow));
     grow
 }
 
-/// [`page_file_growth`] for `files`, with `free` the free bytes of a drive.
-fn growth(files: &[PageFile], phys: u64, total_commit: u64, free: impl Fn(char) -> u64) -> u64 {
+/// [`page_file_growth`] for `files`, with `space` a drive's free bytes and
+/// size.
+fn growth(files: &[PageFile], phys: u64, total_commit: u64, space: impl Fn(char) -> (u64, u64)) -> u64 {
     let current = total_commit.saturating_sub(phys);
-    let most: u64 = files
-        .iter()
-        .map(|f| f.max_mib.map_or(phys.saturating_mul(3), |mb| mb * MIB))
-        .sum();
     let system = || {
         std::env::var("SystemDrive")
             .ok()
             .and_then(|d| d.chars().next())
             .unwrap_or('C')
     };
+    let most: u64 = files
+        .iter()
+        .map(|f| {
+            f.max_mib.map_or_else(
+                || phys.saturating_mul(3).min(space(f.drive.unwrap_or_else(system)).1 / 8),
+                |mb| mb * MIB,
+            )
+        })
+        .sum();
     let room = files
         .iter()
-        .map(|f| free(f.drive.unwrap_or_else(system)))
+        .map(|f| space(f.drive.unwrap_or_else(system)).0)
         .max()
         .unwrap_or(0)
         .saturating_sub(1 << 30);
@@ -167,24 +175,24 @@ fn read_paging_files() -> Vec<String> {
         .collect()
 }
 
-/// Free bytes on drive `letter`.
-fn drive_free(letter: char) -> Option<u64> {
+/// Free bytes and size of drive `letter`.
+fn drive_space(letter: char) -> Option<(u64, u64)> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let root: Vec<u16> = format!("{letter}:\\")
         .encode_utf16()
         .chain(Some(0))
         .collect();
-    let mut free = 0u64;
+    let (mut free, mut size) = (0u64, 0u64);
     // SAFETY: a NUL-terminated root and a live output.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             root.as_ptr(),
             &mut free,
-            std::ptr::null_mut(),
+            &mut size,
             std::ptr::null_mut(),
         )
     };
-    (ok != 0).then_some(free)
+    (ok != 0).then_some((free, size))
 }
 
 #[cfg(test)]
@@ -232,21 +240,23 @@ mod tests {
             max_mib: Some(48 * 1024),
         }];
         let total = 48 * GIB;
-        assert_eq!(growth(&files, 32 * GIB, total, |_| 500 * GIB), 32 * GIB);
+        assert_eq!(growth(&files, 32 * GIB, total, |_| (500 * GIB, 2000 * GIB)), 32 * GIB);
         // Less room on the drive (1 GiB is left free).
-        assert_eq!(growth(&files, 32 * GIB, total, |_| 11 * GIB), 10 * GIB);
+        assert_eq!(growth(&files, 32 * GIB, total, |_| (11 * GIB, 2000 * GIB)), 10 * GIB);
         // System-managed: up to three times the memory.
         let managed = [PageFile {
             drive: Some('C'),
             max_mib: None,
         }];
-        assert_eq!(growth(&managed, 32 * GIB, total, |_| 500 * GIB), 80 * GIB);
+        assert_eq!(growth(&managed, 32 * GIB, total, |_| (500 * GIB, 2000 * GIB)), 80 * GIB);
+        // ... but no more than an eighth of its drive: 32 GiB of a 256 GiB one.
+        assert_eq!(growth(&managed, 32 * GIB, total, |_| (200 * GIB, 256 * GIB)), 16 * GIB);
         // At its maximum, or no page file: nothing.
         let full = [PageFile {
             drive: Some('C'),
             max_mib: Some(16 * 1024),
         }];
-        assert_eq!(growth(&full, 32 * GIB, total, |_| 500 * GIB), 0);
-        assert_eq!(growth(&[], 32 * GIB, total, |_| 500 * GIB), 0);
+        assert_eq!(growth(&full, 32 * GIB, total, |_| (500 * GIB, 2000 * GIB)), 0);
+        assert_eq!(growth(&[], 32 * GIB, total, |_| (500 * GIB, 2000 * GIB)), 0);
     }
 }

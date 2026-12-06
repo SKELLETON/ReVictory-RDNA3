@@ -1,6 +1,7 @@
 //! The pipelines draws and dispatches asked for, kept across runs
 //! (ReVictory): `used-pipelines.txt` beside the list of the title's
-//! creations, one key (`make::key_of`) a line.
+//! creations, one key (`make::key_of`) a line, with the run that last drew
+//! with it (`<key>\t<run>`; a key alone, of earlier builds, is run 0).
 //!
 //! At a start after the first, every listed pipeline is made from its blob
 //! and, nothing having asked for it yet, released (`make::Pending::make`):
@@ -12,20 +13,31 @@
 //! first draw finds them made; the rest are released as before, which keeps
 //! the memory larp's release saves for the pipelines no session draws with.
 //!
+//! A pipeline no run drew with for [`KEEP_RUNS`] runs leaves the list (the
+//! list only grew before: every place ever visited was made and kept at
+//! every start, the start's time and memory growing with it). Its next draw
+//! makes it once and lists it again.
+//!
 //! The asking thread only notes a key ([`note`]); the file is appended to
-//! by whoever saves the list (`super::blobs::save_created`).
+//! by whoever saves the list (`super::blobs::save_created`), and written
+//! anew, without the pipelines left out, at the start ([`listed`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::Mutex;
 
 const FILE: &str = "used-pipelines.txt";
 
+/// Runs a listed pipeline stays listed without being drawn with.
+const KEEP_RUNS: u64 = 10;
+
 #[derive(Default)]
 struct Used {
-    /// Every key known: read from the file, and noted since.
-    known: HashSet<String>,
-    /// Noted since the last save.
+    /// This run's number (one past the newest in the file).
+    run: u64,
+    /// Drawn with this run.
+    drawn: HashSet<String>,
+    /// Drawn with since the last save.
     fresh: Vec<String>,
 }
 
@@ -42,29 +54,64 @@ pub(crate) fn note(key: &str) {
         return;
     }
     with(|u| {
-        if u.known.insert(key.to_owned()) {
+        if u.drawn.insert(key.to_owned()) {
             u.fresh.push(key.to_owned());
         }
     });
 }
 
-/// The keys earlier runs drew with (read once, at the start's queueing).
+/// The keys earlier runs drew with, within the last [`KEEP_RUNS`] (read
+/// once, at the start's queueing); the file is written anew with them only.
 pub(crate) fn listed() -> HashSet<String> {
-    let read: HashSet<String> = super::blobs::dir()
-        .and_then(|dir| std::fs::read_to_string(dir.join(FILE)).ok())
-        .map(|text| parse(&text))
-        .unwrap_or_default();
-    with(|u| u.known.extend(read.iter().cloned()));
-    read
+    let Some(dir) = super::blobs::dir() else {
+        return HashSet::new();
+    };
+    let path = dir.join(FILE);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let lines = text.lines().filter(|l| !l.trim().is_empty()).count();
+    let last = parse(&text);
+    let (run, kept) = keep(&last);
+    with(|u| u.run = run);
+    let dropped = last.len() - kept.len();
+    // Also when it holds a key twice: each run appends the ones it drew.
+    if lines > kept.len() {
+        // Written beside it and renamed over it: a run stopped halfway
+        // leaves the old list, not half of one.
+        let text: String = kept.iter().map(|(k, r)| format!("{k}\t{r}\n")).collect();
+        let fresh = path.with_extension("txt.new");
+        match std::fs::write(&fresh, text).and_then(|()| std::fs::rename(&fresh, &path)) {
+            Ok(()) if dropped > 0 => tracing::info!(kept = kept.len(), dropped, runs = KEEP_RUNS, "pipelines drawn with: those no run drew with lately left the list"),
+            Ok(()) => {}
+            Err(e) => tracing::warn!(error = %e, "pipelines drawn with: the list was not shortened"),
+        }
+    }
+    kept.into_keys().collect()
 }
 
-/// The keys in the file's text: one a line, blank lines skipped.
-fn parse(text: &str) -> HashSet<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect()
+/// The keys in the file's text with the run that last drew with each: one
+/// a line, blank lines skipped; a key alone is run 0.
+fn parse(text: &str) -> HashMap<String, u64> {
+    let mut keys = HashMap::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let (key, run) = match line.split_once('\t') {
+            Some((k, r)) => (k.trim(), r.trim().parse().unwrap_or(0)),
+            None => (line, 0),
+        };
+        let at = keys.entry(key.to_owned()).or_insert(run);
+        *at = (*at).max(run);
+    }
+    keys
+}
+
+/// This run's number, and the keys drawn with in the last [`KEEP_RUNS`].
+fn keep(last: &HashMap<String, u64>) -> (u64, HashMap<String, u64>) {
+    let run = last.values().copied().max().unwrap_or(0) + 1;
+    let kept = last
+        .iter()
+        .filter(|(_, r)| run - **r <= KEEP_RUNS)
+        .map(|(k, r)| (k.clone(), *r))
+        .collect();
+    (run, kept)
 }
 
 /// Whether keys noted since the last save wait for one.
@@ -72,12 +119,12 @@ pub(crate) fn waiting() -> bool {
     with(|u| !u.fresh.is_empty())
 }
 
-/// Appends the keys noted since the last save.
+/// Appends the keys noted since the last save, with this run's number.
 pub(crate) fn save() {
     let Some(dir) = super::blobs::dir() else {
         return;
     };
-    let fresh = with(|u| std::mem::take(&mut u.fresh));
+    let (fresh, run) = with(|u| (std::mem::take(&mut u.fresh), u.run.max(1)));
     if fresh.is_empty() {
         return;
     }
@@ -89,7 +136,7 @@ pub(crate) fn save() {
             file.write_all(
                 fresh
                     .iter()
-                    .map(|k| format!("{k}\n"))
+                    .map(|k| format!("{k}\t{run}\n"))
                     .collect::<String>()
                     .as_bytes(),
             )
@@ -111,9 +158,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_file_is_a_key_a_line() {
-        let keys = parse("abc\n\n  def  \nabc\n");
+    fn the_file_is_a_key_a_line_with_its_run() {
+        let keys = parse("abc\n\n  def\t4  \nabc\t2\nabc\t1\n");
         assert_eq!(keys.len(), 2);
-        assert!(keys.contains("abc") && keys.contains("def"));
+        assert_eq!(keys["abc"], 2);
+        assert_eq!(keys["def"], 4);
+    }
+
+    #[test]
+    fn a_pipeline_not_drawn_for_keep_runs_leaves_the_list() {
+        // Keys of earlier builds (run 0) stay until ten runs pass.
+        let (run, kept) = keep(&parse("old\n"));
+        assert_eq!((run, kept.len()), (1, 1));
+        let last = parse(&format!("old\nlate\t{KEEP_RUNS}\nnew\t{}\n", KEEP_RUNS + 1));
+        let (run, kept) = keep(&last);
+        assert_eq!(run, KEEP_RUNS + 2);
+        assert!(!kept.contains_key("old"));
+        assert!(kept.contains_key("late") && kept.contains_key("new"));
+        assert_eq!(keep(&HashMap::new()).0, 1);
     }
 }
