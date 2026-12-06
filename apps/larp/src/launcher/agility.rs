@@ -25,6 +25,26 @@ pub(super) const SDK_VERSION: &str = "1.620.2";
 const NUGET_URL: &str = "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg";
 const NUGET_PAGE: &str = "https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2";
 const REQUIRED_DLL: &str = "D3D12Core.dll";
+/// BLAKE3 of the package's two x64 runtime files (Microsoft-signed, file
+/// version 1.620.2.0): what is downloaded is used only if it is these bytes.
+const PINNED: [(&str, &str); 2] = [
+    ("D3D12Core.dll", "24c02622c03c1b81ac1507d6eadfc09324adcf37fbde53f2d46ea6c9598e521f"),
+    ("d3d12SDKLayers.dll", "16abfb9c1bf8cfc2274664bf9ca1e28a023fbbc4257bf084d9b838149a04d64a"),
+];
+
+/// Windows PowerShell by its full path (a `powershell.exe` found through the
+/// search path could be any program of that name).
+fn windows_powershell() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// Whether `bytes` are the pinned file `name`.
+fn pinned_ok(name: &str, bytes: &[u8]) -> bool {
+    PINNED
+        .iter()
+        .any(|(n, hash)| n.eq_ignore_ascii_case(name) && blake3::hash(bytes).to_hex().as_str() == *hash)
+}
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Target `D3D12` folder beside this program.
@@ -184,6 +204,11 @@ pub(super) fn download_and_install() -> Result<PathBuf, String> {
     })?;
     let _ = std::fs::remove_file(&probe);
 
+    // Unpacked here first; moved beside the program only once checked.
+    let staging = target.join(".download");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| format!("Could not create {} ({e}).", staging.display()))?;
+
     let temp_zip = std::env::temp_dir().join(format!(
         "revictory-agility-{SDK_VERSION}-{}.nupkg",
         std::process::id()
@@ -207,19 +232,16 @@ pub(super) fn download_and_install() -> Result<PathBuf, String> {
                          if ($name -eq 'D3D12Core.dll') {{ throw ('Missing ' + $entryPath + ' in NuGet package') }} \
                          continue \
                      }} \
-                     $tmp = Join-Path $dest ($name + '.tmp'); \
-                     $final = Join-Path $dest $name; \
-                     [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmp, $true); \
-                     Move-Item -Force -Path $tmp -Destination $final; \
+                     [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $dest $name), $true); \
                  }} \
              }} finally {{ $zip.Dispose() }} \
          }} finally {{ Remove-Item -Force -ErrorAction SilentlyContinue -Path $zipPath }}",
         url = ps_quote(NUGET_URL),
         zip = ps_quote(&temp_zip.to_string_lossy()),
-        dest = ps_quote(&target.to_string_lossy()),
+        dest = ps_quote(&staging.to_string_lossy()),
     );
 
-    let out = Command::new("powershell.exe")
+    let out = Command::new(windows_powershell())
         // (Windows PowerShell started from PowerShell 7 inherits its module path and then
         // finds none of its own cmdlets; the Agility SDK script loads .NET assemblies and
         // should not depend on which shell the launcher was started from.)
@@ -237,6 +259,9 @@ pub(super) fn download_and_install() -> Result<PathBuf, String> {
         .map_err(|e| format!("Failed to start PowerShell: {e}"))?;
 
     let _ = std::fs::remove_file(&temp_zip);
+    let result = if out.status.success() { take_staged(&staging, &target) } else { Ok(()) };
+    let _ = std::fs::remove_dir_all(&staging);
+    result?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -271,6 +296,33 @@ pub(super) fn download_and_install() -> Result<PathBuf, String> {
     Ok(target)
 }
 
+/// Moves the files unpacked into `staging` to `target`, each only if it is
+/// the pinned file of that name; `D3D12Core.dll` must be there.
+fn take_staged(staging: &Path, target: &Path) -> Result<(), String> {
+    let mut checked = Vec::new();
+    for (name, _) in PINNED {
+        let from = staging.join(name);
+        let Ok(bytes) = std::fs::read(&from) else {
+            if name == REQUIRED_DLL {
+                return Err(format!("{name} was not in the downloaded package."));
+            }
+            continue;
+        };
+        if !pinned_ok(name, &bytes) {
+            return Err(format!(
+                "The downloaded {name} is not the file expected from Microsoft's package {SDK_VERSION}; nothing was installed."
+            ));
+        }
+        checked.push(name);
+    }
+    for name in checked {
+        std::fs::rename(staging.join(name), target.join(name)).or_else(|_| {
+            std::fs::copy(staging.join(name), target.join(name)).map(|_| ())
+        }).map_err(|e| format!("Could not put {name} into {} ({e}).", target.display()))?;
+    }
+    Ok(())
+}
+
 /// Checks that `path` exists, is at least 64 KiB, and starts with a PE `"MZ"` header.
 fn is_valid_pe_dll(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
@@ -294,6 +346,23 @@ fn ps_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_pinned_bytes_pass() {
+        assert!(!pinned_ok("D3D12Core.dll", b"MZ not the runtime"));
+        assert!(!pinned_ok("other.dll", b""));
+        let dir = std::env::temp_dir().join(format!("rv-agility-test-{}", std::process::id()));
+        let (staging, target) = (dir.join("s"), dir.join("t"));
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(staging.join(REQUIRED_DLL), b"MZ swapped").unwrap();
+        assert!(take_staged(&staging, &target).is_err());
+        assert!(!target.join(REQUIRED_DLL).exists());
+        std::fs::remove_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        assert!(take_staged(&staging, &target).is_err(), "missing D3D12Core.dll");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ps_quote_escapes_single_quotes() {

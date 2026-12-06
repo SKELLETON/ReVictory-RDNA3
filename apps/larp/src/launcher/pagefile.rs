@@ -6,11 +6,10 @@
 //! evictions or out-of-memory crashes. A 32 GB+ pagefile gives Windows the
 //! commit headroom needed for smooth gameplay.
 
-use std::path::PathBuf;
 use std::process::Command;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HWND};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE, HWND};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, RegCloseKey,
@@ -343,27 +342,16 @@ enum ApplyOutcome {
 
 /// Runs the pagefile setup script elevated via Windows UAC (`ShellExecuteExW` `"runas"`).
 fn apply_elevated(hwnd: HWND, drive: &str, init_mb: u64, max_mb: u64) -> ApplyOutcome {
+    // Given inline, not as a file in %TEMP%: a file there could be changed
+    // by another program between being written and run as administrator.
     let script = build_apply_script(drive, init_mb, max_mb);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let script_path: PathBuf = std::env::temp_dir().join(format!(
-        "revictory-pagefile-{}-{stamp}.ps1",
-        std::process::id()
-    ));
-    if let Err(e) = std::fs::write(&script_path, script) {
-        return ApplyOutcome::Failed(format!("Could not write temporary setup script: {e}"));
-    }
 
     let ps_exe = std::env::var("SystemRoot")
         .map(|r| format!(r"{r}\System32\WindowsPowerShell\v1.0\powershell.exe"))
         .unwrap_or_else(|_| {
             r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_owned()
         });
-    let params = format!(
-        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",
-        script_path.display()
-    );
+    let params = format!("-NoProfile -NonInteractive -EncodedCommand {}", encoded_command(&script));
 
     let verb = wide("runas");
     let file = wide(&ps_exe);
@@ -396,8 +384,8 @@ fn apply_elevated(hwnd: HWND, drive: &str, init_mb: u64, max_mb: u64) -> ApplyOu
     } else {
         // SAFETY: valid process handle returned by `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS`.
         let mut exit_code = 1u32;
+        wait_painting(hwnd, sei.hProcess);
         unsafe {
-            WaitForSingleObject(sei.hProcess, INFINITE);
             GetExitCodeProcess(sei.hProcess, &mut exit_code);
             CloseHandle(sei.hProcess);
         }
@@ -408,8 +396,66 @@ fn apply_elevated(hwnd: HWND, drive: &str, init_mb: u64, max_mb: u64) -> ApplyOu
         }
     };
 
-    let _ = std::fs::remove_file(&script_path);
     outcome
+}
+
+/// `script` as PowerShell's `-EncodedCommand` takes it: Base64 of UTF-16LE.
+pub(super) fn encoded_command(script: &str) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ABC[(n >> (18 - 6 * i)) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Waits for `process` with the launcher's window disabled but still
+/// painted (its messages handled), as a modal dialog does.
+fn wait_painting(hwnd: HWND, process: HANDLE) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+        TranslateMessage, WM_QUIT, PostQuitMessage,
+    };
+    // SAFETY: our window and a live process handle; `msg` is ours.
+    unsafe {
+        EnableWindow(hwnd, 0);
+        let mut quit = None;
+        loop {
+            let r = MsgWaitForMultipleObjects(1, &process, 0, INFINITE, QS_ALLINPUT);
+            if r == 0 {
+                break;
+            }
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_QUIT {
+                    quit = Some(msg.wParam as i32);
+                    continue;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if r != 1 {
+                // WAIT_FAILED: no messages to wait for either.
+                WaitForSingleObject(process, INFINITE);
+                break;
+            }
+        }
+        EnableWindow(hwnd, 1);
+        if let Some(code) = quit {
+            PostQuitMessage(code);
+        }
+    }
 }
 
 /// Opens Windows' built-in Performance Options dialog (`Advanced` -> `Virtual memory`).
@@ -595,6 +641,15 @@ pub(super) fn assist(hwnd: HWND, info: &PagefileInfo) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoded_command_is_base64_of_utf16le() {
+        // "a" -> 61 00; "ab" -> 61 00 62 00; "abc" -> six bytes.
+        assert_eq!(encoded_command("a"), "YQA=");
+        assert_eq!(encoded_command("ab"), "YQBiAA==");
+        assert_eq!(encoded_command("abc"), "YQBiAGMA");
+        assert_eq!(encoded_command(""), "");
+    }
 
     #[test]
     fn parses_windows_paging_files_formats() {

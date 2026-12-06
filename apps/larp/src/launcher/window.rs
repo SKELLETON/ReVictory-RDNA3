@@ -4190,6 +4190,30 @@ fn same_or_inside(path: &Path, folder: &Path) -> bool {
     path.len() >= folder.len() && path[..folder.len()] == folder[..]
 }
 
+/// Copies the saves folder `old` to `new` (missing or empty) whole or not at
+/// all: into `<new>.copying` beside it, renamed to `new` once complete. A
+/// copy that stopped halfway was left in `new`, which then had files: the
+/// next try adopted it without offering the copy again.
+fn copy_saves(old: &Path, new: &Path) -> std::io::Result<()> {
+    let Some(name) = new.file_name() else {
+        // A drive's root: no folder beside it to copy into first.
+        return profiles::copy_dir_recursive(old, new).map_err(std::io::Error::other);
+    };
+    let mut staged = name.to_os_string();
+    staged.push(".copying");
+    let staging = new.with_file_name(staged);
+    let _ = std::fs::remove_dir_all(&staging);
+    if let Err(e) = profiles::copy_dir_recursive(old, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(std::io::Error::other(e));
+    }
+    if new.exists() {
+        // Empty (checked by the caller): only then does this succeed.
+        std::fs::remove_dir(new)?;
+    }
+    std::fs::rename(&staging, new)
+}
+
 /// Keeps `dir` as the data folder (`""`: the default). When the folder it
 /// leaves has saves and the new one has none, offers to copy them over
 /// (nothing is deleted).
@@ -4228,7 +4252,7 @@ fn set_saves_folder(window: HWND, dir: String) {
             MessageBoxW(window, wide(&prompt).as_ptr(), wide(i18n::tr("Saves folder")).as_ptr(), MB_YESNO | MB_ICONQUESTION)
         };
         if answer == IDYES
-            && let Err(e) = profiles::copy_dir_recursive(&old, &new)
+            && let Err(e) = copy_saves(&old, &new)
         {
             say(window, &format!("{}: {e}", i18n::tr("Could not copy the saves")));
             return;
