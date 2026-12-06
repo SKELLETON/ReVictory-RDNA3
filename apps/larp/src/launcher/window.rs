@@ -62,6 +62,21 @@ const AGILITY_DONE: u32 = WM_APP + 3;
 static AGILITY_RESULT: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
 /// Background cache-clearing operation finished.
 const CACHE_CLEAR_DONE: u32 = WM_APP + 4;
+/// The Xbox save export was unpacked and read in the background.
+const XBOX_READ: u32 = WM_APP + 5;
+/// The Xbox save import finished in the background.
+const XBOX_DONE: u32 = WM_APP + 6;
+
+/// An Xbox save import between its steps (`import_xbox_save`).
+struct XboxJob {
+    title_dir: PathBuf,
+    profile: String,
+    /// The zip's unpacked folder, removed at the end.
+    unpacked: Option<PathBuf>,
+    read: Option<Result<crate::support::xboxsave::Export, String>>,
+    done: Option<Result<crate::support::xboxsave::Imported, String>>,
+}
+static XBOX_JOB: Mutex<Option<XboxJob>> = Mutex::new(None);
 static CACHE_CLEAR_RESULT: Mutex<Option<CacheClearReport>> = Mutex::new(None);
 
 struct CacheClearReport {
@@ -4741,52 +4756,142 @@ fn import_xbox_save(window: HWND) {
     }
     let n = file.iter().position(|&c| c == 0).unwrap_or(0);
     let picked = PathBuf::from(String::from_utf16_lossy(&file[..n]));
-    // A zip is unpacked into a folder of its own, removed after.
+    // A zip is unpacked into a folder of its own, removed at the end.
     let unpacked = picked
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
         .then(|| std::env::temp_dir().join(format!("revictory-xbox-import-{}", std::process::id())));
-    let result = (|| -> Result<String, String> {
-        let look = match &unpacked {
-            Some(dir) => {
-                let _ = std::fs::remove_dir_all(dir);
-                xboxsave::unzip(&picked, dir)?;
-                dir.clone()
-            }
-            None => picked.parent().map(Path::to_path_buf).unwrap_or_default(),
-        };
-        let root = xboxsave::find_root(&look)
-            .ok_or_else(|| i18n::tr("No Xbox save export found there (its editable folder is missing).").to_owned())?;
-        let containers = xboxsave::read(&root)?;
-        let active = with(|s| s.choices.save_profile.clone()).unwrap_or_default();
-        let shown = profiles::display_name(&active);
-        let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
-        let prompt = format!(
-            "{} \"{shown}\"?\n\n{}\n\n{}",
-            i18n::tr("Import these Xbox saves into save profile"),
-            names.join(", "),
-            i18n::tr("The profile's current saves are backed up first (saves-backup), and the imported ones become the newest version of each save."),
-        );
-        // SAFETY: a Yes/No box over our window.
-        let answer = unsafe {
-            MessageBoxW(window, wide(&prompt).as_ptr(), wide(i18n::tr("Import Xbox save")).as_ptr(), MB_YESNO | MB_ICONQUESTION)
-        };
-        if answer != IDYES {
-            return Err(String::new());
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let profile = with(|s| s.choices.save_profile.clone()).unwrap_or_default();
+    *XBOX_JOB.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(XboxJob { title_dir, profile, unpacked: unpacked.clone(), read: None, done: None });
+    status(window, i18n::tr("Reading the Xbox save..."));
+    let hwnd = window as usize;
+    // Unpacking and reading off the window's thread (`XBOX_READ` goes on).
+    std::thread::spawn(move || {
+        let read = (|| -> Result<xboxsave::Export, String> {
+            let look = match &unpacked {
+                Some(dir) => {
+                    let _ = std::fs::remove_dir_all(dir);
+                    xboxsave::unzip(&picked, dir)?;
+                    dir.clone()
+                }
+                None => picked.parent().map(Path::to_path_buf).unwrap_or_default(),
+            };
+            let root = xboxsave::find_root(&look).ok_or_else(|| {
+                i18n::tr("No Xbox save export found there (its editable folder is missing).").to_owned()
+            })?;
+            xboxsave::read(&root)
+        })();
+        if let Some(job) = XBOX_JOB.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            job.read = Some(read);
         }
-        profiles::backup_saves(&title_dir, &active).map_err(|e| format!("{}: {e}", i18n::tr("Could not back up the saves")))?;
-        let saves = profiles::saves_dir_for(&title_dir, &active);
-        let count = xboxsave::import(&containers, &saves)?;
-        Result::Ok(format!("{count} {} \"{shown}\".", i18n::tr("Xbox saves imported into save profile")))
-    })();
-    if let Some(dir) = &unpacked {
+        // SAFETY: posts to our launcher window.
+        unsafe { PostMessageW(hwnd as HWND, XBOX_READ, 0, 0) };
+    });
+}
+
+/// The Xbox save export was read (`XBOX_READ`): asks, then backs up and
+/// imports off the window's thread (`XBOX_DONE` reports).
+fn xbox_read(window: HWND) {
+    use crate::support::xboxsave;
+    let mut slot = XBOX_JOB.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(job) = slot.as_mut() else {
+        BUSY.store(false, Ordering::Release);
+        return;
+    };
+    let export = match job.read.take() {
+        Some(Result::Ok(export)) => export,
+        Some(Err(e)) => {
+            let job = slot.take();
+            drop(slot);
+            xbox_end(window, job);
+            say(window, &format!("{}: {e}", i18n::tr("The Xbox save was not imported")));
+            return;
+        }
+        None => return,
+    };
+    let shown = profiles::display_name(&job.profile);
+    let names: Vec<&str> = export.containers.iter().map(|c| c.name.as_str()).collect();
+    let empty = if export.empty.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{} {}", i18n::tr("Left out, as they hold nothing:"), export.empty.join(", "))
+    };
+    let prompt = format!(
+        "{} \"{shown}\"?\n\n{}{empty}\n\n{}",
+        i18n::tr("Import these Xbox saves into save profile"),
+        names.join(", "),
+        i18n::tr("The profile's current saves are backed up first (saves-backup), and the imported ones become the newest version of each save."),
+    );
+    let (title_dir, profile) = (job.title_dir.clone(), job.profile.clone());
+    drop(slot);
+    // SAFETY: a Yes/No box over our window.
+    let answer = unsafe {
+        MessageBoxW(window, wide(&prompt).as_ptr(), wide(i18n::tr("Import Xbox save")).as_ptr(), MB_YESNO | MB_ICONQUESTION)
+    };
+    if answer != IDYES {
+        let job = XBOX_JOB.lock().unwrap_or_else(|e| e.into_inner()).take();
+        xbox_end(window, job);
+        status(window, i18n::tr("Xbox save import cancelled."));
+        return;
+    }
+    status(window, i18n::tr("Importing the Xbox save..."));
+    let hwnd = window as usize;
+    std::thread::spawn(move || {
+        let done = profiles::backup_saves(&title_dir, &profile)
+            .map_err(|e| format!("{}: {e}", i18n::tr("Could not back up the saves")))
+            .map(|_| xboxsave::import(&export.containers, &profiles::saves_dir_for(&title_dir, &profile)));
+        if let Some(job) = XBOX_JOB.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            job.done = Some(done);
+        }
+        // SAFETY: posts to our launcher window.
+        unsafe { PostMessageW(hwnd as HWND, XBOX_DONE, 0, 0) };
+    });
+}
+
+/// The Xbox save import finished (`XBOX_DONE`): what went in, said.
+fn xbox_done(window: HWND) {
+    let job = XBOX_JOB.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let done: Option<Result<(Vec<String>, Vec<(String, String)>), String>> = job
+        .as_ref()
+        .and_then(|j| j.done.clone())
+        .map(|d| d.map(|i| (i.done, i.failed)));
+    let shown = job.as_ref().map(|j| profiles::display_name(&j.profile)).unwrap_or_default();
+    xbox_end(window, job);
+    match done {
+        Some(Result::Ok((done, failed))) if failed.is_empty() => status(
+            window,
+            &format!("{} {} \"{shown}\".", done.len(), i18n::tr("Xbox saves imported into save profile")),
+        ),
+        Some(Result::Ok((done, failed))) => {
+            let failed: Vec<String> = failed.iter().map(|(n, why)| format!("{n}: {why}")).collect();
+            let went_in = if done.is_empty() { i18n::tr("none").to_owned() } else { done.join(", ") };
+            say(
+                window,
+                &format!(
+                    "{}\n\n{} {went_in}\n\n{}\n{}\n\n{}",
+                    i18n::tr("The Xbox save was only partly imported."),
+                    i18n::tr("Imported:"),
+                    i18n::tr("Not imported:"),
+                    failed.join("\n"),
+                    i18n::tr("The saves from before are in the profile's saves-backup folder."),
+                ),
+            );
+        }
+        Some(Err(e)) => say(window, &format!("{}: {e}", i18n::tr("The Xbox save was not imported"))),
+        None => {}
+    }
+}
+
+/// Ends an Xbox save import: its unpacked folder removed, the launcher free.
+fn xbox_end(window: HWND, job: Option<XboxJob>) {
+    if let Some(dir) = job.and_then(|j| j.unpacked) {
         let _ = std::fs::remove_dir_all(dir);
     }
-    match result {
-        Result::Ok(done) => status(window, &done),
-        Err(e) if e.is_empty() => {}
-        Err(e) => say(window, &format!("{}: {e}", i18n::tr("The Xbox save was not imported"))),
-    }
+    BUSY.store(false, Ordering::Release);
     refresh_profiles(window);
 }
 
@@ -5413,6 +5518,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 again(window);
                 agility::notify_result(window, &result);
             }
+            0
+        }
+        XBOX_READ => {
+            xbox_read(window);
+            0
+        }
+        XBOX_DONE => {
+            xbox_done(window);
             0
         }
         CACHE_CLEAR_DONE => {
