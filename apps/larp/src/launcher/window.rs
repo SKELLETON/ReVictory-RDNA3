@@ -1536,7 +1536,7 @@ fn build_dropdown(w: &Widget, s: &State) -> Option<OpenDropdown> {
 }
 
 /// The shapes and text of one painting pass.
-struct Canvas {
+pub(super) struct Canvas {
     graphics: *mut GpGraphics,
     dc: HDC,
 }
@@ -1570,7 +1570,7 @@ impl Canvas {
         }
     }
 
-    fn fill_rect_argb(&self, at: [i32; 4], argb: u32) {
+    pub(super) fn fill_rect_argb(&self, at: [i32; 4], argb: u32) {
         let [x, y, w, h] = at.map(|v| px(v) as f32);
         let mut brush = null_mut();
         // SAFETY: a brush of ours on a live canvas.
@@ -1581,7 +1581,7 @@ impl Canvas {
         }
     }
 
-    fn round_argb(&self, at: [i32; 4], radius: i32, argb: u32) {
+    pub(super) fn round_argb(&self, at: [i32; 4], radius: i32, argb: u32) {
         self.path(at, radius, |path| {
             let mut brush = null_mut();
             // SAFETY: a brush of ours on a live canvas.
@@ -1593,7 +1593,7 @@ impl Canvas {
         });
     }
 
-    fn stroke_round_argb(&self, at: [i32; 4], radius: i32, width: f32, argb: u32) {
+    pub(super) fn stroke_round_argb(&self, at: [i32; 4], radius: i32, width: f32, argb: u32) {
         self.path(at, radius, |path| {
             let mut pen = null_mut();
             // SAFETY: a pen of ours on a live canvas.
@@ -1610,7 +1610,7 @@ impl Canvas {
         });
     }
 
-    fn line_argb(&self, x1: i32, y1: i32, x2: i32, y2: i32, width: f32, argb: u32) {
+    pub(super) fn line_argb(&self, x1: i32, y1: i32, x2: i32, y2: i32, width: f32, argb: u32) {
         let mut pen = null_mut();
         // SAFETY: a pen of ours on a live canvas.
         unsafe {
@@ -1752,7 +1752,7 @@ impl Canvas {
         }
     }
 
-    fn text(
+    pub(super) fn text(
         &self,
         text: &str,
         at: [i32; 4],
@@ -3923,6 +3923,53 @@ fn paint(window: HWND) {
         DeleteDC(memory);
         EndPaint(window, &p);
     }
+}
+
+/// The setup wizard's painting (`super::setup`): the off-screen pass of
+/// [`paint`] for a window `size` (96-DPI units) big, drawn by `f`.
+pub(super) fn paint_with(window: HWND, size: (i32, i32), f: impl FnOnce(&Canvas)) {
+    let mut p = PAINTSTRUCT::default();
+    // SAFETY: one off-screen painting of the window, blitted once.
+    unsafe {
+        let dc = BeginPaint(window, &mut p);
+        let (w, h) = (px(size.0), px(size.1));
+        let memory = CreateCompatibleDC(dc);
+        let bitmap = CreateCompatibleBitmap(dc, w, h);
+        let old = SelectObject(memory, bitmap);
+        let night = CreateSolidBrush(colour(NIGHT_RGB));
+        FillRect(memory, &RECT { left: 0, top: 0, right: w, bottom: h }, night);
+        DeleteObject(night);
+        SetBkMode(memory, TRANSPARENT as i32);
+        let mut graphics = null_mut();
+        if GdipCreateFromHDC(memory, &mut graphics) == Ok {
+            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+            f(&Canvas { graphics, dc: memory });
+            GdipDeleteGraphics(graphics);
+        }
+        BitBlt(dc, 0, 0, w, h, memory, 0, 0, SRCCOPY);
+        SelectObject(memory, old);
+        DeleteObject(bitmap);
+        DeleteDC(memory);
+        EndPaint(window, &p);
+    }
+}
+
+/// GDI+ and the DPI, for the setup wizard drawn before [`run`] (which
+/// starts them again for itself).
+pub(super) fn start_drawing() -> bool {
+    let mut token = 0;
+    let startup = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+    // SAFETY: plain calls; GDI+ for the life of the process.
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        DPI.store(GetDpiForSystem().max(96), Ordering::Relaxed);
+        GdiplusStartup(&mut token, &startup, null_mut()) == Ok
+    }
+}
+
+/// `v` 96-DPI units in pixels.
+pub(super) fn scaled(v: i32) -> i32 {
+    px(v)
 }
 
 fn again(window: HWND) {

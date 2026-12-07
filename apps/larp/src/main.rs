@@ -183,6 +183,11 @@ fn main() -> Result<()> {
     if std::env::args_os().len() <= 1 {
         return launcher::run();
     }
+    // `setup`: the setup wizard (also shown at the very first start).
+    #[cfg(windows)]
+    if std::env::args_os().len() == 2 && std::env::args_os().nth(1).is_some_and(|a| a.eq_ignore_ascii_case("setup")) {
+        return launcher::run_setup();
+    }
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();

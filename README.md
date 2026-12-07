@@ -149,6 +149,24 @@ All measured on the same route; none helped on this card:
 
 ## Playing
 
+### One-click setup
+
+Download `ReVictory-RDNA3.exe` and double-click it. On its first start a **setup wizard** (English
+and 中文) does the rest:
+
+1. **Checks your PC**: Windows, graphics card and driver (version and age), memory, page file,
+   processor, disk. It has a **Fix** button for the page file, and links to the driver page and
+   AMD Software.
+2. **Finds your game**: `game_scarlett_master.exe` of your own copy.
+3. **Installs** to a folder of its own (default `C:\Games\ReVictory-RDNA3`). It adds desktop and
+   Start-menu shortcuts, sets the high-performance graphics card for it, and points the launcher
+   at the game.
+4. **Writes the full guide** beside it: hardware, AMD Software and Windows settings, the first
+   start, recommended settings, troubleshooting. The same guide is
+   [apps/larp/assets/guide.html](apps/larp/assets/guide.html) in this repository.
+
+Run it again any time with `ReVictory-RDNA3.exe setup`. The steps below are the same by hand.
+
 ### First-time setup
 
 1. **Have your own copy of the game** as a folder holding `game_scarlett_master.exe` and its
