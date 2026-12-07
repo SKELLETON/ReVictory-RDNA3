@@ -2,7 +2,7 @@
 
 [![GitHub stars](https://img.shields.io/github/stars/VGLALALA/ReVictory-RDNA3?style=social)](https://github.com/VGLALALA/ReVictory-RDNA3/stargazers)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/X35VPawd8y)
-[![QQ group](https://img.shields.io/badge/QQ%20group-711944749-12B7F5?logo=tencentqq&logoColor=white)](#community)
+[![QQ group](https://img.shields.io/badge/QQ%20group-1137057759-12B7F5?logo=tencentqq&logoColor=white)](#community)
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -368,7 +368,7 @@ command lists (about 2.3 ms a frame), and `victory-recomp` / `victory-replay` on
 ## Community
 
 - Discord: https://discord.gg/X35VPawd8y
-- QQ group (QQ 群): **711944749**
+- QQ group (QQ 群): **1137057759**
 
 [![Star History Chart](https://api.star-history.com/svg?repos=VGLALALA/ReVictory-RDNA3&type=Date)](https://star-history.com/#VGLALALA/ReVictory-RDNA3&Date)
 
