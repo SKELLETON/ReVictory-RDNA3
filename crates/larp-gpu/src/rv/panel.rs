@@ -22,11 +22,12 @@ struct Panel {
     painter: Option<Painter>,
     failed: bool,
     primitives: Vec<ClippedPrimitive>,
-    /// The target size the drawer was last laid out for, and whether the F1
-    /// menu was open then (else larp's panels only): [`draw`]'s `again`
-    /// paints that layout only for the same. Cleared when nothing is shown,
-    /// so a reopened drawer never paints an old layout first.
-    laid_for: Option<(u32, u32, bool)>,
+    /// The target size and the size it is shown at that the drawer was last
+    /// laid out for, and whether the F1 menu was open then (else larp's
+    /// panels only): [`draw`]'s `again` paints that layout only for the
+    /// same. Cleared when nothing is shown, so a reopened drawer never
+    /// paints an old layout first.
+    laid_for: Option<(u32, u32, [u32; 2], bool)>,
     menu: MenuState,
     actions: Vec<Action>,
     stats: Stats,
@@ -160,13 +161,18 @@ pub(crate) fn draw(
             }
         }
     }
-    let pixels_per_point = super::pixels_per_point(height, super::scale());
-    if again && p.laid_for == Some((width, height, menu)) && !p.primitives.is_empty() {
+    // The size the target is shown at: the layout is made for it, and the
+    // painter squeezes it onto the target, so that a window of another shape
+    // (a 32:9 monitor, say) does not stretch the drawer with the target.
+    let shown = super::paint::shown_size((width, height));
+    let shown_key = [shown[0] as u32, shown[1] as u32];
+    let pixels_per_point = super::pixels_per_point(shown_key[1], super::scale());
+    if again && p.laid_for == Some((width, height, shown_key, menu)) && !p.primitives.is_empty() {
         let painter = p.painter.as_mut()?;
         let mut rec = Rec { list, kept: Vec::new() };
         // SAFETY: an open list; the target is in `held` and goes back to it.
         unsafe { list.ResourceBarrier(&[transition(target, held, D3D12_RESOURCE_STATE_RENDER_TARGET)]) };
-        if let Err(e) = painter.paint(host, 0, &mut rec, target, format, (width, height), pixels_per_point, &p.primitives) {
+        if let Err(e) = painter.paint(host, 0, &mut rec, target, format, (width, height), shown, pixels_per_point, &p.primitives) {
             tracing::warn!(error = %e, "overlay: not drawn; the ReVictory drawer is off for this run");
             p.failed = true;
             super::drawer_broken();
@@ -175,16 +181,15 @@ pub(crate) fn draw(
         unsafe { list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, held)]) };
         return Some(rec.kept);
     }
-    p.laid_for = Some((width, height, menu));
+    p.laid_for = Some((width, height, shown_key, menu));
     let ctx = p.ctx.get_or_insert_with(|| {
         let ctx = egui::Context::default();
         ui::apply_style(&ctx);
         ctx
     });
-    let points = egui::vec2(
-        width as f32 / pixels_per_point,
-        height as f32 / pixels_per_point,
-    );
+    // (The mouse comes as a share of the window's client area, which is
+    // what `shown` measures: it maps onto these points as it is.)
+    let points = egui::vec2(shown[0] / pixels_per_point, shown[1] / pixels_per_point);
     // (Only the drawer takes input; larp's panels are its own to drive.)
     let (events, modifiers) = if menu {
         events(points)
@@ -257,6 +262,7 @@ pub(crate) fn draw(
         target,
         format,
         (width, height),
+        shown,
         pixels_per_point,
         &p.primitives,
     ) {

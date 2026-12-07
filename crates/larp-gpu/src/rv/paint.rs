@@ -164,19 +164,34 @@ fn linear(format: DXGI_FORMAT) -> bool {
     )
 }
 
+/// The size a target `width` x `height` is shown at, in the window's
+/// pixels: the window's client area when it stretches the buffer to another
+/// shape (a monitor wider or taller than the buffer, `planes::aspect_viewport`,
+/// which then draws the title's picture narrower with bars beside it), else
+/// the target's own. The overlay is laid out for this size and drawn onto
+/// the whole target, so the window's stretch gives it back its shape while
+/// it still reaches over the bars.
+pub(crate) fn shown_size((width, height): (u32, u32)) -> [f32; 2] {
+    match (crate::planes::aspect_viewport([width, height]), crate::host::shown_client_size()) {
+        (Some(_), Some([w, h])) if w > 0 && h > 0 => [w as f32, h as f32],
+        _ => [width as f32, height as f32],
+    }
+}
+
 /// The scissor of a clip rectangle in points, in pixels of a target that
-/// size; `None` if nothing of it is on the target.
-fn scissor(clip: egui::Rect, pixels_per_point: f32, (width, height): (u32, u32)) -> Option<RECT> {
-    let left = (clip.min.x * pixels_per_point)
+/// size shown `shown` large; `None` if nothing of it is on the target.
+fn scissor(clip: egui::Rect, pixels_per_point: f32, (width, height): (u32, u32), shown: [f32; 2]) -> Option<RECT> {
+    let (sx, sy) = (width as f32 / shown[0], height as f32 / shown[1]);
+    let left = (clip.min.x * pixels_per_point * sx)
         .round()
         .clamp(0.0, width as f32) as i32;
-    let top = (clip.min.y * pixels_per_point)
+    let top = (clip.min.y * pixels_per_point * sy)
         .round()
         .clamp(0.0, height as f32) as i32;
-    let right = (clip.max.x * pixels_per_point)
+    let right = (clip.max.x * pixels_per_point * sx)
         .round()
         .clamp(0.0, width as f32) as i32;
-    let bottom = (clip.max.y * pixels_per_point)
+    let bottom = (clip.max.y * pixels_per_point * sy)
         .round()
         .clamp(0.0, height as f32) as i32;
     (right > left && bottom > top).then_some(RECT {
@@ -499,7 +514,8 @@ impl Painter {
     }
 
     /// Records `primitives` onto `target` (in the render target state, of
-    /// that format and size), in `list`, which is of presenter slot `slot`.
+    /// that format and size, shown `shown` large: [`shown_size`]), in
+    /// `list`, which is of presenter slot `slot`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint(
         &mut self,
@@ -509,6 +525,7 @@ impl Painter {
         target: &ID3D12Resource,
         format: DXGI_FORMAT,
         (width, height): (u32, u32),
+        shown: [f32; 2],
         pixels_per_point: f32,
         primitives: &[ClippedPrimitive],
     ) -> windows::core::Result<()> {
@@ -560,10 +577,10 @@ impl Painter {
             }
         }
         list.keep(&upload.buffer);
-        let points = [
-            width as f32 / pixels_per_point,
-            height as f32 / pixels_per_point,
-        ];
+        // The screen in points, as the layout was made: the vertex shader
+        // maps it over the whole target, which squeezes it where the window
+        // stretches the target.
+        let points = [shown[0] / pixels_per_point, shown[1] / pixels_per_point];
         let constants = [
             points[0].to_bits(),
             points[1].to_bits(),
@@ -612,7 +629,7 @@ impl Painter {
                 let count = mesh.indices.len() as u32;
                 let texture = self.textures.get(&mesh.texture_id);
                 if let (Some(rect), Some(texture)) =
-                    (scissor(**clip, pixels_per_point, (width, height)), texture)
+                    (scissor(**clip, pixels_per_point, (width, height), shown), texture)
                 {
                     if bound != Some(texture.view) {
                         l.SetGraphicsRootDescriptorTable(1, self.gpu_view(texture.view));
