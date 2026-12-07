@@ -70,6 +70,14 @@
     // of values made of scalars (0x268, 0x670, 0x3d84; be6c 0x64c, 0x1380, 0x13a4, 0x1de0).
     (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
     (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+    // The same family without CB: Cascades, CascadesAlpha and CascadesAlphaPPPC. On AMD the
+    // first has a replacement (`shader-replace`); on a host of 32-lane waves without one (an
+    // NVIDIA GPU, where that replacement is left out, issue #97) their stripped forms
+    // ([`STRIPPED_GONE`]) let each half-wave pick its own filter: the sun's shadows on the
+    // ground came out in blocks, with copies of nearby geometry in them (RTX 5080).
+    (0x191ecaed66eea3b1, Rule::LanePairs), // CS_ShadowRenderTiledCascades
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
