@@ -8609,6 +8609,15 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        // ReVictory: our own lists are never left out as empty
+        // (`HostList::skippable`). They record into the host list directly
+        // (the present's copy of the picture: `CopyResource` and barriers),
+        // which the skip does not see: with nothing drawn over the picture,
+        // the copy was left out and the screen kept its last picture while
+        // the game ran on (a "frozen" loading screen with sound playing).
+        for list in runs {
+            list.must_run();
+        }
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
@@ -9066,6 +9075,8 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
+        // Never left out as empty: see [`Host::execute`].
+        list.must_run();
         let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2]) else {
             return 0;
         };
