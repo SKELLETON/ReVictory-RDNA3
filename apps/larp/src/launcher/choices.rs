@@ -182,7 +182,9 @@ impl Default for Choices {
             framegen: false,
             framegen_3: false,
             dlss_fg: 0,
-            cap: CAPS[0].0.into(),
+            // 60: a 30 cap halves what the card can show (v3.6 measured 34-39 fps
+            // uncapped by 30 on an RX 7900 XTX at 1440p to 4K).
+            cap: CAPS[2].0.into(),
             output: String::new(),
             ultrawide: false,
             series_s: false,
@@ -403,10 +405,16 @@ impl Choices {
 
     /// A 240 cap kept by a launcher before the one that writes `cap_checked`
     /// (`own`, the launcher's file) was most likely its "Uncapped", which
-    /// v3.1 and v3.2 read as 240: the 60 cap, once. Someone who chose 240
-    /// chooses it again.
+    /// v3.1 and v3.2 read as 240: the 60 cap, once. A 30 cap kept by a
+    /// launcher before the one that writes `cap_60` was most likely the old
+    /// default (30): the 60 cap, once. Someone who chose either chooses it
+    /// again.
     pub(super) fn settle_old_cap(&mut self, own: &str) {
-        if !lines(own).contains_key("cap_checked") && self.cap == CAPS[4].0 {
+        let own = lines(own);
+        if !own.contains_key("cap_checked") && self.cap == CAPS[4].0 {
+            self.cap = CAPS[2].0.to_owned();
+        }
+        if !own.contains_key("cap_60") && self.cap == CAPS[0].0 {
             self.cap = CAPS[2].0.to_owned();
         }
     }
@@ -521,6 +529,8 @@ impl Choices {
             ("extra", self.extra.as_str()),
             // A 240 cap kept from here on was chosen (`Self::settle_old_cap`).
             ("cap_checked", "1"),
+            // A 30 cap kept from here on was chosen, not the old default.
+            ("cap_60", "1"),
         ];
         all.iter()
             .map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " ")))
@@ -769,7 +779,7 @@ mod tests {
         assert_eq!(off["LARP_UPSCALER"], "off");
         assert!(!off.contains_key("LARP_UPSCALER_SCALE"));
         assert_eq!(off["LARP_FRAME_GENERATION"], "0");
-        assert_eq!(off["LARP_FRAME_RATE"], "30");
+        assert_eq!(off["LARP_FRAME_RATE"], "60");
         // The game's own prompt choice stays.
         assert!(!off.contains_key("LARP_PROMPTS"));
         assert_eq!(
@@ -835,6 +845,15 @@ mod tests {
         let own = Choices { cap: "4.167".into(), ..chosen.clone() }.own();
         chosen.settle_old_cap(&own);
         assert_eq!(chosen.cap, "4.167");
+        // A 30 cap from a launcher before `cap_60` (the old default) is the
+        // 60 cap once; one kept since stays.
+        let mut old30 = Choices::read("exe=x\n", "frame_interval_ms=33.333\n");
+        old30.settle_old_cap("exe=x\ncap_checked=1\n");
+        assert_eq!(old30.cap, "16.667");
+        let mut chosen30 = Choices::read("exe=x\n", "frame_interval_ms=33.333\n");
+        let own30 = Choices { cap: "33.333".into(), ..chosen30.clone() }.own();
+        chosen30.settle_old_cap(&own30);
+        assert_eq!(chosen30.cap, "33.333");
         // On NVIDIA cards, whose frame generation the game's menu picked.
         let mut nv_back = Choices { fsr: 3, framegen: true, dlss_fg: 3, ..Choices::default_for(Some(GpuVendor::Nvidia)) };
         nv_back.take_game_settings("frame_generation = 2x\nframe_generator = fsr\n");
