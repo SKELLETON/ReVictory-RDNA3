@@ -182,8 +182,8 @@ impl Default for Choices {
             framegen: false,
             framegen_3: false,
             dlss_fg: 0,
-            // 60: a 30 cap halves what the card can show (v3.6 measured 34-39 fps
-            // uncapped by 30 on an RX 7900 XTX at 1440p to 4K).
+            // 60: a 30 cap holds back cards that run above it (v3.6 measured
+            // 34-39 fps uncapped on an RX 7900 XTX at 1440p to 4K).
             cap: CAPS[2].0.into(),
             output: String::new(),
             ultrawide: false,
@@ -416,6 +416,16 @@ impl Choices {
         }
         if !own.contains_key("cap_60") && self.cap == CAPS[0].0 {
             self.cap = CAPS[2].0.to_owned();
+        }
+    }
+
+    /// The one-time cap move (`Self::settle_old_cap`) on what the launcher
+    /// kept (`own`), then what the game's menus saved since (`game`, larp's
+    /// `settings.ini`): a cap chosen in the game is never moved.
+    pub(super) fn settle_then_take(&mut self, own: &str, game: Option<&str>) {
+        self.settle_old_cap(own);
+        if let Some(ini) = game {
+            self.take_game_settings(ini);
         }
     }
 
@@ -854,6 +864,22 @@ mod tests {
         let own30 = Choices { cap: "33.333".into(), ..chosen30.clone() }.own();
         chosen30.settle_old_cap(&own30);
         assert_eq!(chosen30.cap, "33.333");
+        // A 30 (or 240) cap picked in the game's menu stays, even when the
+        // launcher's file predates `cap_60` (`cap_checked`).
+        let mut game30 = Choices::read("exe=x\n", "frame_interval_ms=16.667\n");
+        game30.settle_then_take("exe=x\ncap_checked=1\n", Some("frame_rate = 30\n"));
+        assert_eq!(game30.cap, "33.333");
+        let mut game240 = Choices::read("exe=x\n", "frame_interval_ms=16.667\n");
+        game240.settle_then_take("exe=x\n", Some("frame_rate = 240\n"));
+        assert_eq!(game240.cap, "4.167");
+        // With nothing newer from the game, the old default 30 still moves.
+        let mut kept30 = Choices::read("exe=x\n", "frame_interval_ms=33.333\n");
+        kept30.settle_then_take("exe=x\ncap_checked=1\n", None);
+        assert_eq!(kept30.cap, "16.667");
+        // A game menu left at `default` does not stop the move.
+        let mut def30 = Choices::read("exe=x\n", "frame_interval_ms=33.333\n");
+        def30.settle_then_take("exe=x\ncap_checked=1\n", Some("frame_rate = default\n"));
+        assert_eq!(def30.cap, "16.667");
         // On NVIDIA cards, whose frame generation the game's menu picked.
         let mut nv_back = Choices { fsr: 3, framegen: true, dlss_fg: 3, ..Choices::default_for(Some(GpuVendor::Nvidia)) };
         nv_back.take_game_settings("frame_generation = 2x\nframe_generator = fsr\n");

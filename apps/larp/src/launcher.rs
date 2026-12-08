@@ -748,10 +748,7 @@ fn kept() -> Choices {
     i18n::set_chinese(c.chinese);
     // What the game's menus (F1, F10) changed since the launcher last kept its
     // choices: larp's settings.ini, when newer than launcher.txt.
-    if let Some(ini) = newer_game_settings() {
-        c.take_game_settings(&ini);
-    }
-    c.settle_old_cap(&own);
+    c.settle_then_take(&own, newer_game_settings().as_deref());
     let beside = here().join(TITLE);
     if beside.is_file() {
         c.exe = beside.to_string_lossy().into_owned();
