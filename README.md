@@ -59,7 +59,7 @@ updates still merge in. What they do:
   pipeline from its disk blob at the start, then releases the ones no draw has asked for yet, to
   save memory. The first draw that needs one again waits while it is rebuilt on the drawing
   thread: 70 to 300 ms each on AMD's driver, up to several seconds when many come at once (entering
-  the world asks for thousands). We note each pipeline a draw asks for in `used-pipelines.txt`,
+  the world asks for thousands). larp notes each pipeline a draw asks for in `drawn-pipelines.txt` (since v3.7; before, our own `used-pipelines.txt`, carried over once),
   and from the next start those are made and **kept**. Only pipelines never drawn in an earlier
   session can still cause a hitch, once.
 - **A quicker warm start** (`pipeline/host.rs`, `blobs.rs`). A root signature is made once per
@@ -137,7 +137,7 @@ All measured on the same route; none helped on this card:
   - Replacements compiled without `precise`: no change in fps.
   - A hand-written version of the heaviest draw (2.8 ms a frame): 2.82 against 2.84 ms. Its cost isn't in its arithmetic.
 - **Skipping a draw once instead of waiting for its pipeline:** worse spikes, because the skipped draws come back with long waits.
-- **Making every pipeline in the background:** fewer than 10,000 of ~80,000 made in three minutes, and the average fell from 45 to 39 fps. AMD's driver makes them one at a time. It is left off, behind `LARP_KEEP_RESIDENT=1`.
+- **Making every pipeline in the background:** fewer than 10,000 of ~80,000 made in three minutes, and the average fell from 45 to 39 fps. AMD's driver makes them one at a time. It was left off, and the switch was removed in v3.7.
 
 ## Requirements
 
@@ -230,7 +230,7 @@ Measured on the RX 7900 XTX: FSR Balanced, frame generation off, run route, 2 ru
 ### The first hour
 
 - In the first session, a place you enter for the first time can hitch once while its
-  pipelines are built. These pipelines are noted (`used-pipelines.txt`) and kept made from the
+  pipelines are built. These pipelines are noted (`drawn-pipelines.txt`) and kept made from the
   next start on, so the same place does not hitch again.
 - After a **driver update or a new release**, press **Build pipelines** in **Settings → Game**
   once. It starts the game, makes every known pipeline and exits, so the first real session is

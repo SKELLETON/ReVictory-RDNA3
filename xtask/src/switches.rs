@@ -65,7 +65,20 @@ fn documented_switches_are_read() {
     );
     // Named in larp's own documents (v1.1.6) though its code reads neither; left
     // as larp has them so its documents merge cleanly.
-    const LARP_DOCUMENTS_ONLY: [&str; 2] = ["LARP_DISPLAY_REFRESH", "LARP_DS_TRIGGER_RUMBLE"];
+    // The same for larp v1.2.4-amd's documents (FAQ, troubleshooting, launchers).
+    const LARP_DOCUMENTS_ONLY: [&str; 11] = [
+        "LARP_DISPLAY_REFRESH",
+        "LARP_DS_TRIGGER_RUMBLE",
+        "LARP_KEEP",
+        "LARP_KEEP_PIPELINES",
+        "LARP_PASSES_HOT",
+        "LARP_QUIET_WAITS",
+        "LARP_RADV_TRANSFER_QUEUE",
+        "LARP_ROOT",
+        "LARP_SUBMIT_SPLIT",
+        "LARP_TEXTURE_ROOM_PERCENT",
+        "LARP_WAIT_SPIN",
+    ];
     let dead: Vec<&str> = unread(&documented, &sources)
         .into_iter()
         .filter(|n| !LARP_DOCUMENTS_ONLY.contains(n))

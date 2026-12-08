@@ -1,10 +1,10 @@
 //! Frame generation between the title's presented frames, by one of two
 //! generators: NVIDIA's DLSS frame generation, or AMD's FSR frame
 //! generation ([`crate::fsrfg`]). How many frames are generated to each of
-//! the title's (none, or one, two or three: 2x to 4x) and by which
+//! the title's (none, or one to five: 2x to 6x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
-//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+//! generator offers ([`offered`]: DLSS up to five, FSR one); off until
 //! asked. Unless one is named, DLSS generates where NGX offers frame
 //! generation, else FSR where AMD's runtime does. Either generator works
 //! with either of the layer's upscalers: both answer the title's upscaler
@@ -95,15 +95,15 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
-use crate::dlss::{Map, Params, succeeded};
+use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
-/// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (a 6x rate).
+const MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -156,6 +156,17 @@ impl Generator {
         }
     }
 
+    /// What the card's time in its generation goes under
+    /// (`crate::cardzones`).
+    fn card_name(self) -> &'static str {
+        match self {
+            Generator::Dlss => "layer: DLSS frame generation",
+            Generator::Fsr => "layer: FSR frame generation",
+            Generator::Mvfg => "layer: MVFG frame generation",
+            Generator::Ditto => "layer: DittoSR frame generation",
+        }
+    }
+
     /// The FidelityFX runtime of a generator on the FSR path.
     fn library(self) -> crate::ffx::Library {
         match self {
@@ -172,8 +183,10 @@ static ASKED: AtomicU32 = AtomicU32::new(0);
 /// 4 DittoSR, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
-/// [`prepare`]'s findings by generator: the most frames it generates to one
-/// of the title's, or why it is not there.
+/// [`prepare`]'s findings by generator: the raw hardware/driver most frames
+/// each generates to one of the title's, or why it is not there.
+/// (`crate::mfg::effective_max_generated` is applied dynamically so late
+/// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x.)
 static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
@@ -202,7 +215,11 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
     }
-    OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
+    let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))?;
+    Ok(match generator {
+        Generator::Dlss => crate::mfg::effective_max_generated(raw).clamp(1, MOST_GENERATED),
+        _ => raw,
+    })
 }
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
@@ -290,6 +307,12 @@ pub fn status() -> String {
         said.push(' ');
         said.push_str(&larp_core::i18n::format("status.fg_most", &[&(most + 1)]));
     }
+    if generator == Generator::Dlss
+        && let Some(note) = crate::mfg::status_note()
+    {
+        said.push(' ');
+        said.push_str(&note);
+    }
     said
 }
 
@@ -310,8 +333,8 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
-    match OFFERED[generator.index()].get() {
-        Some(Ok(most)) if can(generator) => (generator, asked().min(*most)),
+    match offered_by(generator) {
+        Ok(most) if can(generator) => (generator, asked().min(most)),
         _ => (generator, 0),
     }
 }
@@ -365,14 +388,13 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
 pub fn prepare() -> Vec<String> {
     let mut lines = Vec::new();
     for generator in Generator::ALL {
-        let found = OFFERED[generator.index()]
-            .get_or_init(|| match generator {
-                Generator::Dlss => available_dlss(),
-                Generator::Fsr => available_fsr(),
-                Generator::Mvfg => available_mvfg(),
-                Generator::Ditto => available_ditto(),
-            })
-            .clone();
+        let _ = OFFERED[generator.index()].get_or_init(|| match generator {
+            Generator::Dlss => available_dlss(),
+            Generator::Fsr => available_fsr(),
+            Generator::Mvfg => available_mvfg(),
+            Generator::Ditto => available_ditto(),
+        });
+        let found = offered_by(generator);
         let name = generator.name();
         lines.push(match found {
             Ok(most) => format!(
@@ -411,7 +433,10 @@ fn available_dlss() -> Result<u32, String> {
     // SAFETY: the core's export; it writes the map's pointer.
     let result = unsafe { (ngx.capability)(&mut caps) };
     if !succeeded(result) || caps.is_null() {
-        return Err(format!("NGX gave no capability parameters ({result:#x})"));
+        return Err(format!(
+            "NGX gave no capability parameters ({})",
+            result_text(result)
+        ));
     }
     let map = Map { params: caps, layout: ngx.layout };
     let available = map.get_i32(c"FrameGeneration.Available");
@@ -427,10 +452,259 @@ fn available_dlss() -> Result<u32, String> {
     if available != Some(1) {
         return Err(format!(
             "frame generation is not available (FrameGeneration.Available {available:?}, FeatureInitResult \
-             {init_result:?}; the model nvngx_dlssg.dll is looked for in the model folder LARP_DLSS_PATH)"
+             {}; the model nvngx_dlssg.dll is looked for in {})",
+            init_result_text(init_result),
+            models_place(crate::dlss::model_folder().is_some())
         ));
     }
+    if let Some(note) = count_note(most, crate::dlss::model_folder().is_some(), dlssg_version) {
+        tracing::info!("{note}");
+    }
+    crate::mfg::try_unlock_loaded_providers();
     Ok(most.unwrap_or(1).clamp(1, MOST_GENERATED))
+}
+
+/// Where NGX looks for the model `nvngx_dlssg.dll`, as a message says it:
+/// `folder_named` is whether `LARP_DLSS_PATH` names a model folder
+/// (`crate::dlss::model_folder`); without one NGX has the program's own.
+fn models_place(folder_named: bool) -> &'static str {
+    let named = folder_named;
+    if named {
+        "the model folder LARP_DLSS_PATH"
+    } else {
+        "larp.exe's folder, as LARP_DLSS_PATH names no model folder"
+    }
+}
+
+/// What is said where NGX reports no maximum of generated frames and 1 is
+/// taken: `most` is its `DLSSG.MultiFrameCountMax`, none where it has none.
+/// Nothing where it reports one. `folder_named` is as for [`models_place`];
+/// `dlssg_version` gives what is said of the model's version
+/// ([`dlssg_version`]), and is asked only for a note.
+fn count_note(
+    most: Option<u32>,
+    folder_named: bool,
+    dlssg_version: impl FnOnce() -> String,
+) -> Option<String> {
+    most.is_none().then(|| {
+        format!(
+            "frame generation by DLSS: NGX reports no maximum number of generated frames \
+             (DLSSG.MultiFrameCountMax), so at most 1 is generated to each frame of the title (2x)\n  3x and 4x may \
+             need a newer nvngx_dlssg.dll in {}; {}",
+            models_place(folder_named),
+            dlssg_version()
+        )
+    })
+}
+
+/// The file version of a program file (a DLL), as its version resource
+/// holds it: major, minor, build and revision. Read from the resource's
+/// `VS_FIXEDFILEINFO`, found by its signature with the structure version
+/// 1.0 behind it (`verrsrc.h`); the signature alone is also in the code of
+/// a file that reads version resources itself.
+fn file_version(file: &[u8]) -> Option<[u16; 4]> {
+    // The signature, then the structure's version where the whole is sought.
+    let start = [0xFEEF_04BD_u32.to_le_bytes(), 0x0001_0000_u32.to_le_bytes()].concat();
+    let at = file.windows(start.len()).position(|w| w == start)?;
+    let u32_at = |at: usize| Some(u32::from_le_bytes(file.get(at..at + 4)?.try_into().ok()?));
+    let (most, least) = (u32_at(at + 8)?, u32_at(at + 12)?);
+    Some([
+        (most >> 16) as u16,
+        most as u16,
+        (least >> 16) as u16,
+        least as u16,
+    ])
+}
+
+/// What a message says of the version of DLSS frame generation's model,
+/// `nvngx_dlssg.dll`: `loaded` is the version of the file the process has
+/// loaded by that name, `in_folder` that of the file in the model folder.
+/// NGX may load a model from elsewhere (one it downloaded, under a name of
+/// its own), so only a loaded file's version is said to be the one in use.
+fn dlssg_version_said(loaded: Option<[u16; 4]>, in_folder: Option<[u16; 4]>) -> String {
+    let dotted = |v: [u16; 4]| format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3]);
+    match (loaded, in_folder) {
+        (Some(version), _) => format!("the nvngx_dlssg.dll loaded is version {}", dotted(version)),
+        (None, Some(version)) => format!(
+            "the nvngx_dlssg.dll in the model folder is version {}; NGX may have loaded another",
+            dotted(version)
+        ),
+        (None, None) => {
+            "no nvngx_dlssg.dll is loaded by that name or in the model folder: its version is not known".to_owned()
+        }
+    }
+}
+
+/// [`dlssg_version_said`] of this process and its model folder; the
+/// folder's file is read only where none is loaded.
+fn dlssg_version() -> String {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    const FILE: &str = "nvngx_dlssg.dll";
+    let loaded = || {
+        let name: Vec<u16> = FILE.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a terminated name.
+        let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        let mut path = [0u16; 1024];
+        // SAFETY: a module's handle and a buffer of the length given.
+        let length =
+            unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+        // The whole buffer: a path cut short.
+        let path = path
+            .get(..length)
+            .filter(|p| !p.is_empty() && p.len() < 1024)?;
+        file_version(&std::fs::read(std::ffi::OsString::from_wide(path)).ok()?)
+    };
+    let in_folder = || {
+        let folder = crate::dlss::model_folder()?;
+        file_version(&std::fs::read(std::path::Path::new(&folder).join(FILE)).ok()?)
+    };
+    let loaded = loaded();
+    let in_folder = if loaded.is_none() { in_folder() } else { None };
+    dlssg_version_said(loaded, in_folder)
+}
+
+#[cfg(test)]
+mod dlssg_version_tests {
+    use super::{count_note, dlssg_version, dlssg_version_said, file_version, models_place};
+
+    /// A `VS_FIXEDFILEINFO` up to its file version.
+    fn fixed(structure: u32, version: [u16; 4]) -> Vec<u8> {
+        let [major, minor, build, revision] = version.map(u32::from);
+        [
+            0xFEEF_04BD,
+            structure,
+            (major << 16) | minor,
+            (build << 16) | revision,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+    }
+
+    #[test]
+    fn a_file_version_is_read_from_the_version_resource() {
+        let mut file = vec![0x4D, 0x5A, 0x90, 0x00, 0x03];
+        file.extend(fixed(0x0001_0000, [310, 2, 1, 0]));
+        file.extend([0u8; 16]);
+        assert_eq!(file_version(&file), Some([310, 2, 1, 0]));
+    }
+
+    /// The driver's `nvngx_dlssg.dll` 310.2.1 has the signature three times
+    /// in its code before its resource, each with other bytes behind it.
+    #[test]
+    fn the_signature_in_code_before_the_resource_is_passed_over() {
+        let mut file = fixed(0x00D8_850F, [442, 0, 18432, 0]);
+        file.extend([0xCC; 3]);
+        file.extend(fixed(0x0001_0000, [310, 9, 16, 0]));
+        assert_eq!(file_version(&file), Some([310, 9, 16, 0]));
+    }
+
+    #[test]
+    fn a_file_without_a_version_resource_has_no_version() {
+        assert_eq!(file_version(b"MZ, and nothing of a version"), None);
+        assert_eq!(file_version(&fixed(0x00D8_850F, [442, 0, 18432, 0])), None);
+        // The resource cut short of its version.
+        assert_eq!(
+            file_version(&fixed(0x0001_0000, [310, 2, 1, 0])[..12]),
+            None
+        );
+        assert_eq!(file_version(&[]), None);
+    }
+
+    #[test]
+    fn the_loaded_file_is_the_one_whose_version_is_said_to_be_in_use() {
+        let said = dlssg_version_said(Some([310, 2, 1, 0]), Some([310, 9, 16, 0]));
+        assert_eq!(said, "the nvngx_dlssg.dll loaded is version 310.2.1.0");
+    }
+
+    #[test]
+    fn the_folders_file_is_not_said_to_be_the_one_in_use() {
+        let said = dlssg_version_said(None, Some([310, 9, 16, 0]));
+        assert_eq!(
+            said,
+            "the nvngx_dlssg.dll in the model folder is version 310.9.16.0; NGX may have loaded another"
+        );
+    }
+
+    #[test]
+    fn no_file_found_is_said_so() {
+        let said = dlssg_version_said(None, None);
+        assert_eq!(
+            said,
+            "no nvngx_dlssg.dll is loaded by that name or in the model folder: its version is not known"
+        );
+    }
+
+    /// Whatever this process and its environment have, one of the three is said.
+    #[test]
+    fn something_is_said_of_this_process() {
+        let said = dlssg_version();
+        assert!(said.contains("nvngx_dlssg.dll"), "{said}");
+    }
+
+    #[test]
+    fn a_missing_most_count_is_noted_with_the_models_version() {
+        let note = count_note(None, true, || {
+            "the nvngx_dlssg.dll loaded is version 310.2.1.0".to_owned()
+        })
+        .expect("a note");
+        assert!(
+            note.contains("at most 1 is generated to each frame of the title (2x)"),
+            "{note}"
+        );
+        assert!(note.starts_with("frame generation by DLSS: "), "{note}");
+        assert!(note.contains("DLSSG.MultiFrameCountMax"), "{note}");
+        assert!(
+            note.contains("3x and 4x may need a newer nvngx_dlssg.dll"),
+            "{note}"
+        );
+        assert!(
+            note.ends_with(
+                "in the model folder LARP_DLSS_PATH; the nvngx_dlssg.dll loaded is version 310.2.1.0"
+            ),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn without_a_model_folder_the_note_names_the_programs_own() {
+        let note =
+            count_note(None, false, || "its version is not known".to_owned()).expect("a note");
+        assert!(
+            note.ends_with(
+                "nvngx_dlssg.dll in larp.exe's folder, as LARP_DLSS_PATH names no model folder; its version is not known"
+            ),
+            "{note}"
+        );
+        assert!(!note.contains("the model folder LARP_DLSS_PATH"), "{note}");
+    }
+
+    #[test]
+    fn the_models_place_is_the_folder_named_or_the_programs_own() {
+        assert_eq!(models_place(true), "the model folder LARP_DLSS_PATH");
+        assert_eq!(
+            models_place(false),
+            "larp.exe's folder, as LARP_DLSS_PATH names no model folder"
+        );
+    }
+
+    #[test]
+    fn a_most_count_ngx_reports_is_not_noted_and_no_file_is_read() {
+        for most in [1, 3] {
+            assert_eq!(
+                count_note(Some(most), true, || panic!("the version was asked for")),
+                None
+            );
+            assert_eq!(
+                count_note(Some(most), false, || panic!("the version was asked for")),
+                None
+            );
+        }
+    }
 }
 
 /// The most frames FSR generates to one of the title's, or why it is not
@@ -558,7 +832,10 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a texture.
     match unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) } {
-        Ok(()) => made.inspect(|t| crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t)),
+        Ok(()) => made.inspect(|t| {
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t);
+            crate::residency::set_resource(&host.device, t, crate::residency::Priority::Critical);
+        }),
         Err(e) => {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -606,6 +883,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     Some(made)
 }
 
+/// What the card's time in [`dispatched`]'s copies goes under
+/// (`crate::cardzones`).
+pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth and motion vectors";
+
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
@@ -622,6 +903,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
+    crate::cardzones::own(list, CARD_INPUTS);
     // SAFETY: an open host list; the title's two textures in the layouts
     // it hands them to its upscaler in, which shaders read and so a copy
     // may (`crate::barriers`); our two, which every list leaves in their
@@ -656,8 +938,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     };
     let key = title_list as usize;
     let mut pending = held(&PENDING);
-    // A list recorded again without having been submitted, and lists the
-    // title threw away.
+    // A list may record another upscaler dispatch before it is submitted.
     pending.retain(|(k, _)| *k != key);
     if pending.len() >= 8 {
         pending.remove(0);
@@ -665,6 +946,22 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     pending.push((key, inputs));
     PENDING_ANY.store(true, Relaxed);
+}
+
+fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
+    let index = pending.iter().position(|(key, _)| *key == list)?;
+    Some(pending.remove(index).1)
+}
+
+/// The title discards this recording on list reset or destruction. Inputs
+/// already moved to SUBMITTED still belong to the upcoming present.
+pub(crate) fn discard_recording(list: This) {
+    if !PENDING_ANY.load(Relaxed) {
+        return;
+    }
+    let mut pending = held(&PENDING);
+    let _ = take_pending(&mut pending, list as usize);
+    PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
 /// The title submits `lists`, in this order, on the thread that presents:
@@ -676,8 +973,7 @@ pub(crate) fn submitted(lists: &[This]) {
     }
     let mut pending = held(&PENDING);
     for &list in lists {
-        if let Some(i) = pending.iter().position(|(k, _)| *k == list as usize) {
-            let (_, mut inputs) = pending.remove(i);
+        if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
             inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
@@ -685,6 +981,15 @@ pub(crate) fn submitted(lists: &[This]) {
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
+    let mut pending = vec![(1, "discarded recording"), (2, "another list")];
+    assert_eq!(take_pending(&mut pending, 1), Some("discarded recording"));
+    assert_eq!(take_pending(&mut pending, 1), None);
+    assert_eq!(take_pending(&mut pending, 2), Some("another list"));
 }
 
 type M4 = [[f64; 4]; 4];
@@ -791,12 +1096,31 @@ impl View {
     }
 }
 
-/// A list of ours and its allocator, and our fence's value behind its
-/// last run.
+/// A list of ours and its allocator, our fence's value behind its last
+/// run, and that run's marks for the card's time.
 struct OwnList {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     sent: u64,
+    zones: crate::cardzones::OwnerLanded,
+}
+
+/// What the card's time goes under (`crate::cardzones`) in the list that
+/// generates, before the generation; and in a list that shows a picture.
+const CARD_KEPT: &str = "layer: frame generation's copies of the title's picture";
+const CARD_SHOWN: &str = "layer: frame generation's pictures into the window";
+
+/// Of lists whose last runs our fence was signalled `sent` behind (0: never
+/// run), the places of those that have run by the fence's value `finished`,
+/// in the order they ran.
+fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
+    let mut ran: Vec<(u64, usize)> = sent
+        .enumerate()
+        .filter(|&(_, sent)| sent != 0 && sent <= finished)
+        .map(|(place, sent)| (sent, place))
+        .collect();
+    ran.sort_unstable();
+    ran.into_iter().map(|(_, place)| place).collect()
 }
 
 /// The pictures of ours a frame goes through: the title's own, kept until
@@ -851,7 +1175,7 @@ impl Drop for NgxFeature {
         unsafe {
             let result = (ngx.release)(self.handle as *mut c_void);
             if !succeeded(result) {
-                tracing::warn!(result = format_args!("{result:#x}"), "DLSS frame generation: the feature could not be released");
+                tracing::warn!(result = %result_text(result), "DLSS frame generation: the feature could not be released");
             }
             (ngx.destroy)(self.params as *mut Params);
         }
@@ -936,6 +1260,9 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// Every picture [`Self::show`] presents, from the title's present (the first generated
+    /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
+    meter: ShownMeter,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -973,17 +1300,40 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            meter: ShownMeter::new(),
         })
+    }
+
+    /// With the card's time summed (`crate::cardzones::times`): every list
+    /// of ours that has run lands its marks, in the order the lists ran.
+    /// (A list landed already lands nothing.)
+    fn land(&mut self) {
+        if !crate::cardzones::times() {
+            return;
+        }
+        // SAFETY: our fence.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
+            self.lists[place].zones.landed();
+        }
     }
 
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
-    /// not run.
-    fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+    /// not run. The card's time in the list goes under `name` up to where
+    /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
+    fn run(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+    ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
+        // (Behind the fence's reading: the list taken below has landed.)
+        self.land();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -994,7 +1344,12 @@ impl Presenting {
                         let list: ID3D12GraphicsCommandList =
                             host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                         list.Close()?;
-                        Ok(OwnList { allocator, list, sent: 0 })
+                        Ok(OwnList {
+                            allocator,
+                            list,
+                            sent: 0,
+                            zones: Default::default(),
+                        })
                     })()
                 };
                 match made {
@@ -1016,7 +1371,9 @@ impl Presenting {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
-                record(&own.list);
+                own.zones.begin(&own.list, name);
+                record(&own.list, &own.zones);
+                own.zones.close(host, &own.list);
                 own.list.Close()?;
                 host.run_own(&own.list, &self.fence, self.sent + 1)
             })()
@@ -1028,6 +1385,7 @@ impl Presenting {
                 true
             }
             Err(e) => {
+                own.zones.not_sent();
                 tracing::warn!(error = %e, "frame generation: a list of ours did not run");
                 false
             }
@@ -1062,7 +1420,7 @@ impl Presenting {
         let mut panel = None;
         // ReVictory's F1 drawer's buffers (`crate::rv`).
         let mut drawer = None;
-        let ran = self.run(host, |list| {
+        let ran = self.run(host, CARD_SHOWN, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1108,6 +1466,11 @@ impl Presenting {
         }
         if ran {
             self.present();
+            // The first generated picture is counted when the card has made it
+            // (`ShownMeter::anchored`), where the pacer waits for that.
+            if !(shown == Shown::Generated(0) && pace_from_made()) {
+                self.meter.shown(shown, 0, Instant::now());
+            }
         }
     }
 
@@ -1277,7 +1640,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
     if !succeeded(result) || params.is_null() {
-        tracing::error!(result = format_args!("{result:#x}"), "DLSS frame generation: no parameter map");
+        tracing::error!(result = %result_text(result), "DLSS frame generation: no parameter map");
         return None;
     }
     let map = Map { params, layout: ngx.layout };
@@ -1289,14 +1652,16 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     map.set_u32(c"DLSSG.InternalWidth", render[0]);
     map.set_u32(c"DLSSG.InternalHeight", render[1]);
     map.set_u32(c"DLSSG.DynamicResolution", 0);
+    crate::mfg::try_unlock_loaded_providers();
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list.as_raw(), NGX_FEATURE_FRAME_GENERATION, params, &mut handle) };
+    crate::mfg::try_unlock_loaded_providers();
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
         tracing::error!(
-            result = format_args!("{result:#x}"),
+            result = %result_text(result),
             picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
             render = format_args!("{}x{}", render[0], render[1]),
             "DLSS frame generation: the feature could not be made; the title's frames are presented as they are"
@@ -1400,27 +1765,203 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
 }
 
+/// Why a generation failed where NGX's evaluation returned the failure
+/// `result`.
+fn evaluation_failure(result: u32) -> String {
+    format!("an evaluation returned {}", result_text(result))
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_evaluation_names_its_result() {
+    assert!(
+        evaluation_failure(0xBAD0_0005)
+            .starts_with("an evaluation returned 0xbad00005 (InvalidParameter: ")
+    );
+}
+
 /// A plane the title lays over its picture (a title texture's host copy)
 /// and the format it is read in.
 pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
 
 /// `generator` goes off at the title's next present ([`switch`]) and stays
 /// off: what failed would fail again.
-fn give_up(generator: Generator, why: std::fmt::Arguments) {
-    if GAVE_UP[generator.index()].set(why.to_string()).is_ok() {
-        let after = if ASKED_GENERATOR.load(Relaxed) == 0 {
-            "the other generator takes over where it can"
-        } else {
-            "the title's frames are presented as they are"
-        };
-        tracing::error!("{} frame generation is off for the rest of the run: {why}; {after}", generator.name());
+///
+/// `to_try` gives what the player can do about it, if anything; it is asked
+/// only where this is the call that gives the generator up.
+fn give_up(
+    generator: Generator,
+    why: std::fmt::Arguments,
+    to_try: impl FnOnce() -> Option<String>,
+) {
+    let why = why.to_string();
+    if GAVE_UP[generator.index()].set(why.clone()).is_ok() {
+        let named = ASKED_GENERATOR.load(Relaxed) != 0;
+        tracing::error!(
+            "{}",
+            give_up_line(generator, &why, named, to_try().as_deref())
+        );
+    }
+}
+
+/// The line that says `generator` is given up for the run: why, what
+/// follows (`named`: a generator was asked for by name, so no other takes
+/// over) and, on a line of its own, what to try.
+fn give_up_line(generator: Generator, why: &str, named: bool, to_try: Option<&str>) -> String {
+    let after = if named {
+        "the title's frames are presented as they are"
+    } else {
+        "the other generator takes over where it can"
+    };
+    let to_try = to_try.map_or(String::new(), |what| format!("\n  to try: {what}"));
+    format!(
+        "{} frame generation is off for the rest of the run: {why}; {after}{to_try}",
+        generator.name()
+    )
+}
+
+/// Whether a generator is given up for the run, now that `failures` of its
+/// generations failed in a row.
+fn gives_up(failures: u32) -> bool {
+    failures >= FAILURES_TO_GIVE_UP
+}
+
+/// Why a generator is given up after failures in a row, the last of them
+/// for `why`.
+fn failures_in_a_row(why: &str) -> String {
+    format!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}")
+}
+
+/// What a player can try once `generator` is given up after failed
+/// generations: for DLSS, whose failures are NGX's refusals, another model
+/// or another generator. `folder_named` is as for [`models_place`];
+/// `dlssg_version` gives what is said of the model's version
+/// ([`dlssg_version`]), and is asked only for DLSS.
+fn to_try(
+    generator: Generator,
+    folder_named: bool,
+    dlssg_version: impl FnOnce() -> String,
+) -> Option<String> {
+    (generator == Generator::Dlss).then(|| {
+        format!(
+            "another version of nvngx_dlssg.dll in {} ({}), or another generator: \
+             LARP_FRAME_GENERATOR=fsr, mvfg or ditto, or the layer's menu (with none named, FSR takes over where it \
+             can)",
+            models_place(folder_named),
+            dlssg_version()
+        )
+    })
+}
+
+#[cfg(test)]
+mod give_up_tests {
+    use super::{
+        FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up, to_try,
+    };
+
+    #[test]
+    fn a_generator_is_given_up_at_the_eighth_failure_in_a_row() {
+        assert_eq!(FAILURES_TO_GIVE_UP, 8);
+        assert!((0..8).all(|failures| !gives_up(failures)));
+        assert!(gives_up(8) && gives_up(9));
+    }
+
+    #[test]
+    fn the_reason_names_the_count_and_the_last_failure() {
+        let why =
+            failures_in_a_row("an evaluation returned 0xbad00005 (InvalidParameter: a parameter)");
+        assert_eq!(
+            why,
+            "8 generations failed in a row, the last: an evaluation returned 0xbad00005 (InvalidParameter: a parameter)"
+        );
+    }
+
+    #[test]
+    fn what_to_try_is_said_for_dlss_with_the_models_version_and_the_other_generators() {
+        let said = to_try(Generator::Dlss, true, || {
+            "the nvngx_dlssg.dll loaded is version 310.2.1.0".to_owned()
+        })
+        .expect("advice");
+        assert!(
+            said.starts_with(
+                "another version of nvngx_dlssg.dll in the model folder LARP_DLSS_PATH (the nvngx_dlssg.dll loaded \
+                 is version 310.2.1.0), or another generator"
+            ),
+            "{said}"
+        );
+        assert!(
+            said.contains("with none named, FSR takes over where it can"),
+            "{said}"
+        );
+        assert!(
+            said.contains("LARP_FRAME_GENERATOR=fsr, mvfg or ditto"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn without_a_model_folder_what_to_try_names_the_programs_own() {
+        let said = to_try(Generator::Dlss, false, || {
+            "its version is not known".to_owned()
+        })
+        .expect("advice");
+        assert!(
+            said.starts_with(
+                "another version of nvngx_dlssg.dll in larp.exe's folder, as LARP_DLSS_PATH names no model folder (its \
+                 version is not known), or another generator"
+            ),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn nothing_to_try_is_said_for_the_other_generators_and_no_file_is_read() {
+        for generator in [Generator::Fsr, Generator::Mvfg, Generator::Ditto] {
+            assert_eq!(
+                to_try(generator, true, || panic!("the version was asked for")),
+                None,
+                "{generator:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_line_says_the_generator_why_and_what_follows() {
+        assert_eq!(
+            give_up_line(Generator::Fsr, "no fence", false, None),
+            "FSR frame generation is off for the rest of the run: no fence; the other generator takes over where it can"
+        );
+        assert_eq!(
+            give_up_line(Generator::Dlss, "no fence", true, None),
+            "DLSS frame generation is off for the rest of the run: no fence; the title's frames are presented as they are"
+        );
+    }
+
+    #[test]
+    fn what_to_try_is_on_a_second_indented_line() {
+        let line = give_up_line(
+            Generator::Dlss,
+            "8 failed, the last: 0xbad00005",
+            true,
+            Some("another model"),
+        );
+        let lines: Vec<&str> = line.lines().collect();
+        assert_eq!(lines.len(), 2, "{line}");
+        assert!(
+            lines[0].contains("0xbad00005") && lines[0].ends_with("presented as they are"),
+            "{line}"
+        );
+        assert_eq!(lines[1], "  to try: another model");
     }
 }
 
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
-    held(&PENDING).clear();
-    PENDING_ANY.store(false, Relaxed);
+    {
+        let mut pending = held(&PENDING);
+        pending.clear();
+        PENDING_ANY.store(false, Relaxed);
+    }
     *held(&SUBMITTED) = None;
     *held(&COPIES) = None;
 }
@@ -1445,6 +1986,7 @@ fn switch(
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
             p.wait();
+            p.land();
         }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
@@ -1462,7 +2004,7 @@ fn switch(
             // Of frames before it was on, and maybe of one long before.
             forget_inputs();
             let Some(made) = Presenting::new(host, swap_chain, window) else {
-                give_up(generator, format_args!("no fence"));
+                give_up(generator, format_args!("no fence"), || None);
                 return 0;
             };
             *presenting = Some(made);
@@ -1521,6 +2063,8 @@ pub(crate) fn present(
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
+    // (A frame that steps aside below records no list of ours.)
+    p.land();
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
     p.window = (window, format);
@@ -1530,7 +2074,7 @@ pub(crate) fn present(
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
-        let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
+        let step = clamp_step(p.step);
         p.interval = (p.interval + step) / 2;
     }
     let inputs = held(&SUBMITTED).take();
@@ -1592,7 +2136,11 @@ pub(crate) fn present(
         return aside(p, failed);
     }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
-        give_up(generator, format_args!("no textures for the generated frames"));
+        give_up(
+            generator,
+            format_args!("no textures for the generated frames"),
+            || None,
+        );
         return aside(p, failed);
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
@@ -1606,7 +2154,7 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    let ran = p.run(host, |list| {
+    let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -1652,6 +2200,7 @@ pub(crate) fn present(
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
                 }
+                zones.mark(list, feature.made_for.generator.card_name());
                 match &feature.of {
                     Of::Ngx(ngx) => {
                         let evaluation = Evaluation {
@@ -1668,7 +2217,7 @@ pub(crate) fn present(
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
-                                failure = Some(format!("an evaluation returned {result:#x}"));
+                                failure = Some(evaluation_failure(result));
                                 break;
                             }
                         }
@@ -1764,7 +2313,11 @@ pub(crate) fn present(
     }
     if !ran {
         // Nothing of ours ran: the caller's copy shows the frame.
-        give_up(generator, format_args!("a list of ours did not run"));
+        give_up(
+            generator,
+            format_args!("a list of ours did not run"),
+            || None,
+        );
         return aside(p, failed);
     }
     if feature.is_none() || failure.is_some() {
@@ -1778,8 +2331,18 @@ pub(crate) fn present(
                 );
             }
             p.failures += 1;
-            if p.failures >= FAILURES_TO_GIVE_UP {
-                give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
+            if gives_up(p.failures) {
+                give_up(
+                    generator,
+                    format_args!("{}", failures_in_a_row(&why)),
+                    || {
+                        to_try(
+                            generator,
+                            crate::dlss::model_folder().is_some(),
+                            dlssg_version,
+                        )
+                    },
+                );
             }
         }
         // The title's picture is in ours: shown from there, once.
@@ -1829,27 +2392,218 @@ fn pace_from_made() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Clamps a measured title frame step before smoothing into `Presenting::interval`.
+fn clamp_step(step: Duration) -> Duration {
+    step.clamp(Duration::from_millis(4), Duration::from_millis(160))
+}
+
+/// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
+///
+/// `present()` queues `Shown::Kept` at `interval * each / (each + 1)` after the
+/// title's present, and `pacer()` adds the anchor shift to every waiting entry.
+/// Capping the shift at `interval / (each + 1)` minus a small margin keeps
+/// `Kept` strictly ahead of the next title present at 2x, 3x, and 4x.
+fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
+    let slot = interval / (each.max(1) + 1);
+    let margin = Duration::from_millis(1).min(slot / 4);
+    slot.saturating_sub(margin)
+}
+
+/// What frame generation showed ([`Presenting::show`]), for a line every 5 s (release builds
+/// too): how even the pictures reach the screen with frame generation on, which the title's
+/// present times (the host's line) do not say. Kept in [`Presenting`], under the lock both
+/// showing paths already hold: no lock of its own.
+struct ShownMeter {
+    since: Instant,
+    last: Option<Instant>,
+    /// Microseconds from the picture shown before, ending on a generated picture / on the
+    /// title's own. Kept apart: short steps into one kind and long into the other are the
+    /// uneven pacing players see (#1479, #607), which one list of all steps hides.
+    into_generated: Vec<u32>,
+    into_kept: Vec<u32>,
+    skipped: u64,
+    /// Microseconds from the title's present until the card had made the first generated
+    /// picture ([`pacer`]'s anchor), and how many waits for it ended at the cap instead.
+    made_after: Vec<u32>,
+    capped: u32,
+}
+
+impl ShownMeter {
+    const EVERY: Duration = Duration::from_secs(5);
+
+    fn new() -> Self {
+        ShownMeter {
+            since: Instant::now(),
+            last: None,
+            into_generated: Vec::new(),
+            into_kept: Vec::new(),
+            skipped: 0,
+            made_after: Vec::new(),
+            capped: 0,
+        }
+    }
+
+    /// [`pacer`]'s wait for the first generated picture, from the title's present at `since`,
+    /// ended after `took`: made, or at the cap. That picture's Present call was made at the
+    /// title's present, but it can reach the screen only once made: it is counted as shown
+    /// then (at the cap, when the wait gave up), not at its call. Taken at its call instead,
+    /// it looks shown right after the title's picture before it, and the title's picture
+    /// long after it, however evenly the screen shows them.
+    fn anchored(&mut self, made: bool, since: Instant, took: Duration) {
+        if made {
+            self.made_after.push(took.as_micros().min(u128::from(u32::MAX)) as u32);
+        } else {
+            self.capped += 1;
+        }
+        self.shown(Shown::Generated(0), 0, since + took);
+    }
+
+    /// One picture shown at `now`, after `skipped` that were late and left out.
+    fn shown(&mut self, shown: Shown, skipped: u64, now: Instant) {
+        self.skipped += skipped;
+        if let Some(before) = self.last.replace(now) {
+            // A made time can fall before a late picture counted at its call: no panic, 0.
+            let us = now.saturating_duration_since(before).as_micros().min(u128::from(u32::MAX)) as u32;
+            match shown {
+                Shown::Generated(_) => self.into_generated.push(us),
+                Shown::Kept => self.into_kept.push(us),
+            }
+        }
+        if now.duration_since(self.since) >= Self::EVERY {
+            if let Some(line) = self.summary(now.duration_since(self.since)) {
+                tracing::info!("{line}");
+            }
+            self.since = now;
+            self.into_generated.clear();
+            self.into_kept.clear();
+            self.skipped = 0;
+            self.made_after.clear();
+            self.capped = 0;
+        }
+    }
+
+    /// The line for what was counted over `over`; none when nothing generated was shown.
+    fn summary(&mut self, over: Duration) -> Option<String> {
+        if self.into_generated.is_empty() {
+            return None;
+        }
+        let (g, k) = (self.into_generated.len(), self.into_kept.len());
+        let shown = (g + k) as f64 / over.as_secs_f64().max(1e-3);
+        let gen_median = percentile(&mut self.into_generated, 0.5);
+        let kept_median = percentile(&mut self.into_kept, 0.5);
+        let mut all: Vec<u32> = self.into_generated.iter().chain(&self.into_kept).copied().collect();
+        let (median, p95, p99, longest) =
+            (percentile(&mut all, 0.5), percentile(&mut all, 0.95), percentile(&mut all, 0.99), percentile(&mut all, 1.0));
+        let waits = self.made_after.len() as u32 + self.capped;
+        let made = if waits == 0 {
+            String::new()
+        } else {
+            format!(
+                "; the first generated picture made {:.1} ms after the title's present (median), {} of {waits} waits for it \
+                 ended at the cap",
+                percentile(&mut self.made_after, 0.5),
+                self.capped
+            )
+        };
+        Some(format!(
+            "frame generation shown: {shown:.1} pictures/s ({g} generated, {k} the title's, {} late and left out); \
+             between shown pictures median {median:.1} ms, 95th percentile {p95:.1}, 99th {p99:.1}, longest {longest:.1}; \
+             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}",
+            self.skipped
+        ))
+    }
+}
+
+/// The `share` (0..=1) percentile of `v` in ms, in O(n) (`select_nth_unstable`, no sort);
+/// reorders `v`. 0 for none.
+fn percentile(v: &mut [u32], share: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let at = ((v.len() - 1) as f64 * share.clamp(0.0, 1.0)).round() as usize;
+    f64::from(*v.select_nth_unstable(at).1) / 1e3
+}
+
+#[cfg(test)]
+#[test]
+fn shown_meter_tells_uneven_pacing_from_even() {
+    let t = Instant::now();
+    let ms = |n: u64| Duration::from_millis(n);
+    // Even 2x at 40 fps shown: 12.5 ms each way.
+    let mut even = ShownMeter::new();
+    even.since = t;
+    let mut at = t;
+    for i in 0..40 {
+        at += Duration::from_micros(12_500);
+        even.shown(if i % 2 == 0 { Shown::Generated(0) } else { Shown::Kept }, 0, at);
+    }
+    let line = even.summary(ms(500)).unwrap();
+    assert!(line.contains("median into a generated one 12.5 ms, into the title's 12.5 ms"), "{line}");
+    // The #1479 pattern: the generated picture 2 ms after the title's, then 23 ms to the next.
+    let mut uneven = ShownMeter::new();
+    uneven.since = t;
+    let mut at = t;
+    for _ in 0..20 {
+        at += ms(23);
+        uneven.shown(Shown::Kept, 0, at);
+        at += ms(2);
+        uneven.shown(Shown::Generated(0), 0, at);
+    }
+    let line = uneven.summary(ms(500)).unwrap();
+    assert!(line.contains("median into a generated one 2.0 ms, into the title's 23.0 ms"), "{line}");
+    // What this machine showed (FSR 2x, title frames 30 ms apart): the generated picture's
+    // Present call right at the title's present, 1 ms after the title's picture before it, but
+    // made 14 ms later. Counted when made, the steps are 15 and 15 ms, not 1 and 29.
+    let mut made = ShownMeter::new();
+    made.since = t;
+    let mut present = t;
+    for _ in 0..20 {
+        made.anchored(true, present, ms(14));
+        made.shown(Shown::Kept, 0, present + ms(29));
+        present += ms(30);
+    }
+    let line = made.summary(ms(600)).unwrap();
+    assert!(line.contains("median into a generated one 15.0 ms, into the title's 15.0 ms"), "{line}");
+    assert!(line.contains("made 14.0 ms after the title's present (median), 0 of 20 waits"), "{line}");
+    // Nothing generated: no line.
+    let mut off = ShownMeter::new();
+    off.shown(Shown::Kept, 0, t + ms(16));
+    off.shown(Shown::Kept, 0, t + ms(33));
+    assert!(off.summary(ms(33)).is_none());
+    // Percentiles without sorting.
+    let mut v = vec![5000, 1000, 3000, 2000, 4000];
+    assert_eq!(percentile(&mut v, 0.0), 1.0);
+    assert_eq!(percentile(&mut v, 0.5), 3.0);
+    assert_eq!(percentile(&mut v, 1.0), 5.0);
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        if let Some(p) = presenting.as_mut() {
+            p.land();
+        }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
         // each follows the one before by a whole step. Looked at every half
-        // millisecond; at most a quarter of the title's frame time is
-        // waited for or added, so the title's own picture stays ahead of
-        // its next present.
+        // millisecond; waited for and shifted by at most `anchor_wait_cap`
+        // (`interval / (each + 1) - margin`), so the title's own picture
+        // (`Kept`, queued at `interval * each / (each + 1)`) always stays
+        // strictly ahead of its next present across 2x, 3x, and 4x.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
             // SAFETY: our fence.
             let made = unsafe { p.fence.GetCompletedValue() } >= value;
             let took = since.elapsed();
-            let most = p.interval / 4;
+            let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+            let most = anchor_wait_cap(p.interval, each);
             if made || took >= most {
                 p.anchor = None;
+                p.meter.anchored(made, since, took);
                 let shift = took.min(most);
                 for (at, _) in p.waiting.iter_mut() {
                     *at += shift;
@@ -1875,6 +2629,7 @@ fn pacer() {
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                        p.meter.skipped += skipped;
                         p.show(host, shown);
                     }
                     presenting
@@ -1939,7 +2694,7 @@ pub(crate) fn report(frames: f64) {
 
 
 /// The frames asked to be generated to each of the title's (0 off, up to
-/// three), for Streamline's frame generation (`crate::slfg`), which says
+/// five), for Streamline's frame generation (`crate::slfg`), which says
 /// itself what the card gives.
 pub(crate) fn asked_count() -> u32 {
     asked()
@@ -2078,5 +2833,79 @@ impl ForStreamline {
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::{Duration, anchor_wait_cap, clamp_step};
+
+    #[test]
+    fn clamp_step_bounds_low_fps_and_spikes() {
+        assert_eq!(clamp_step(Duration::from_millis(1)), Duration::from_millis(4));
+        assert_eq!(clamp_step(Duration::from_micros(33_333)), Duration::from_micros(33_333));
+        assert_eq!(clamp_step(Duration::from_micros(66_667)), Duration::from_micros(66_667));
+        assert_eq!(clamp_step(Duration::from_millis(120)), Duration::from_millis(120));
+        assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(160));
+    }
+
+    #[test]
+    fn anchor_wait_cap_keeps_kept_before_next_present() {
+        // 15 FPS (~66.7 ms), 30 FPS (~33.3 ms), 60 FPS (~16.7 ms), and clamped 160 ms.
+        for interval in [
+            Duration::from_micros(16_667),
+            Duration::from_micros(33_333),
+            Duration::from_micros(66_667),
+            Duration::from_millis(160),
+        ] {
+            for each in 1..=3 {
+                let step = interval / (each + 1);
+                let cap = anchor_wait_cap(interval, each);
+                let kept_at = step * each + cap;
+                assert!(
+                    kept_at < interval,
+                    "each={each} interval={interval:?}: kept_at={kept_at:?} must stay < interval"
+                );
+                assert!(cap > Duration::ZERO, "each={each} interval={interval:?}: cap must be positive");
+            }
+        }
+        // Verify concrete 2x caps at 15 FPS and 30 FPS (slot - 1 ms margin).
+        assert_eq!(anchor_wait_cap(Duration::from_millis(66), 1), Duration::from_millis(32));
+        assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
+        // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
+        assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+    }
+}
+
+#[cfg(test)]
+mod card_time_tests {
+    use super::{CARD_KEPT, CARD_SHOWN, Generator, ran_in_order};
+
+    /// The card's time is summed by a mark's name: two kinds of work under
+    /// one name are one row, and a name changed changes the rows a report
+    /// is read by.
+    #[test]
+    fn each_generator_and_each_list_of_ours_has_a_card_name_of_its_own() {
+        let mut names: Vec<&str> = Generator::ALL.iter().map(|g| g.card_name()).collect();
+        names.extend([CARD_KEPT, CARD_SHOWN]);
+        let wanted = [
+            "layer: DLSS frame generation",
+            "layer: FSR frame generation",
+            "layer: MVFG frame generation",
+            "layer: DittoSR frame generation",
+            "layer: frame generation's copies of the title's picture",
+            "layer: frame generation's pictures into the window",
+        ];
+        assert_eq!(names, wanted);
+    }
+
+    /// The profiler's row takes zones in the order the card ran them.
+    #[test]
+    fn lists_that_have_run_land_in_the_order_they_ran() {
+        // By place: run fifth, never run, run third, still to run, run fourth.
+        let sent = [5, 0, 3, 7, 4];
+        assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
+        assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
+        assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
     }
 }

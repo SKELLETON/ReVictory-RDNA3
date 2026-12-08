@@ -23,6 +23,12 @@ and credits [Darner](https://github.com/tyr0nsur/Darner) and
 | `crates/larp-formats/src/bcpack-tables.bin` | Constant tables of the BCPack texture-compression format | Not the project's work; part of the format, kept by the owner's decision (2026-11-23, [docs/asset-policy.md](docs/asset-policy.md)). The GPL does not cover it |
 | `apps/larp/assets/background.jpg` | Launcher artwork | From upstream [ReVIctory](https://github.com/ReTerryDavis/ReVIctory), recorded there as not from the game |
 
+## Compiled into the program from source
+
+| Crate | What | Owner and licence |
+|---|---|---|
+| `mimalloc` 0.1.52 (bundles mimalloc 3.3.2) | The program's Rust allocator (`apps/larp/src/main.rs`), larp's choice since v1.2: per-thread heaps, so the shader-translation and recording threads do not queue on the system heap's lock. The title's own `malloc`, the graphics runtime and the driver keep the system heaps | Microsoft Corporation (mimalloc) and the crate's authors, MIT |
+
 ## Files packed into a release build
 
 A release `ReVictory-RDNA3.exe` carries these (compressed) and writes them beside itself at

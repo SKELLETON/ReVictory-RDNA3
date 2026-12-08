@@ -36,6 +36,8 @@ pub const PARAMETER: u32 = 6;
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
+/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION` (`ffxOverrideVersion`): chained to a
+/// creation, it pins the effect to one version id of [`versions`].
 pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
@@ -365,23 +367,32 @@ pub fn prepare(library: Library) -> Result<String, String> {
     ANSWER[library.index()].get_or_init(|| load(library)).clone()
 }
 
+/// Resolves `<exe_dir>\<dir_name>` as a fallback folder beside `larp.exe`.
+fn beside_exe(dir_name: &str) -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("the executable's folder is not known ({e})"))?;
+    let beside = exe.parent().map(|d| d.join(dir_name)).ok_or("the executable has no folder")?;
+    Ok(beside.display().to_string())
+}
+
 /// The DLL to load for `library`, or why there is none to look for.
 fn library_path(library: Library) -> Result<String, String> {
     let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
     match library {
         Library::Amd => {
-            let folder =
-                named("LARP_FSR_PATH").ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
-            Ok(format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/'])))
+            let folder = match named("LARP_FSR_PATH") {
+                Some(folder) => folder,
+                None => beside_exe("fsr")?,
+            };
+            let dll = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
+            if named("LARP_FSR_PATH").is_none() && !std::path::Path::new(&dll).is_file() {
+                return Err("LARP_FSR_PATH unset (and no fsr\\ folder beside the executable)".to_owned());
+            }
+            Ok(dll)
         }
         Library::Ditto => {
             let folder = match named("LARP_DITTOSR_PATH") {
                 Some(folder) => folder,
-                None => {
-                    let exe = std::env::current_exe().map_err(|e| format!("the executable's folder is not known ({e})"))?;
-                    let beside = exe.parent().map(|d| d.join("dittosr")).ok_or("the executable has no folder")?;
-                    beside.display().to_string()
-                }
+                None => beside_exe("dittosr")?,
             };
             Ok(format!(r"{}\amd_fidelityfx_dx12.dll", folder.trim_end_matches(['\\', '/'])))
         }

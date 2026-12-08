@@ -137,7 +137,7 @@ fn probe_cache_sync(_c: &Choices) -> Result<CacheHealth> {
     // `%LOCALAPPDATA%\larp\cache`) and translates shaders as the game runs:
     // always ready to start. What it holds is counted for the Game & Cache
     // page: the translated shaders (`shaders\`) and the pipelines kept made
-    // at the start (`pipelines\used-pipelines.txt`, one a line).
+    // at the start (`pipelines\drawn-pipelines.txt`, one a line).
     let cache = std::env::var_os("LARP_CACHE_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -154,8 +154,18 @@ fn probe_cache_sync(_c: &Choices) -> Result<CacheHealth> {
                 }
             }
         }
-        if let Result::Ok(text) = std::fs::read_to_string(cache.join("pipelines").join("used-pipelines.txt")) {
-            used = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<std::collections::HashSet<_>>().len();
+        // larp's list of them, else ours of before v3.7 (`<key>\t<run>` a line).
+        let pipelines = cache.join("pipelines");
+        let text = std::fs::read_to_string(pipelines.join("drawn-pipelines.txt"))
+            .or_else(|_| std::fs::read_to_string(pipelines.join("used-pipelines.txt")));
+        if let Result::Ok(text) = text {
+            used = text
+                .lines()
+                .filter_map(|l| l.split('\t').next())
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<std::collections::HashSet<_>>()
+                .len();
         }
     }
     Ok(CacheHealth::Warm(CacheCounts {
