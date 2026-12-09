@@ -875,9 +875,12 @@ impl Module {
         let bad = |x: V| !self.finite_data(x, nf);
         match &inst.op {
             Op::Cast(Cast::Bitcast, x) => bad(*x),
-            // Integers made from floats or other integers, and floats from
-            // integers.
-            Op::Cast(_, _) => false,
+            // Floats made from integers are numbers. Integers made from
+            // floats may hold any bits; an integer narrowed or widened keeps
+            // the bits it had (larp's halves are made so, `Lower::f16_bits`).
+            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => false,
+            Op::Cast(Cast::FpToUi | Cast::FpToSi, _) => true,
+            Op::Cast(_, x) => bad(*x),
             Op::Bin(Bin::SDiv | Bin::UDiv, a, b) if float => {
                 // (A quotient by a constant that is not zero, or by a value
                 // kept above 0, of a number.)
@@ -887,14 +890,25 @@ impl Module {
             }
             Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) if float => bad(*a) || bad(*b),
             Op::Bin(_, _, _) if float => true,
-            // A sign or magnitude taken with a mask keeps an infinity.
-            Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) => match (self.int_k(*a), self.int_k(*b)) {
+            // Bits of a finite float taken with a mask: clearing bits never
+            // makes the exponent all ones, and nor does setting or flipping
+            // bits outside it (a sign, a mantissa); a mask that sets or flips
+            // exponent bits, or two values joined by `|` or `^`, may (an
+            // infinity built as `x | 0x7F800000`).
+            Op::Bin(Bin::And, a, b) => match (self.int_k(*a), self.int_k(*b)) {
                 (_, Some(_)) => bad(*a),
                 (Some(_), _) => bad(*b),
-                _ => bad(*a) || bad(*b),
+                _ => bad(*a) && bad(*b),
             },
-            // Other integer arithmetic: the bits of a number it computes.
-            Op::Bin(_, _, _) => false,
+            Op::Bin(Bin::Or | Bin::Xor, a, b) => match (self.int_k(*a), self.int_k(*b)) {
+                (_, Some((_, k))) => k & EXPONENTS != 0 || bad(*a),
+                (Some((_, k)), _) => k & EXPONENTS != 0 || bad(*b),
+                _ => true,
+            },
+            // Other integer arithmetic (shifts, sums: an exponent built as
+            // `(e + 127) << 23`, a half's bits made from a float's) may give
+            // any bits.
+            Op::Bin(_, _, _) => true,
             // A legacy product of a component and the reciprocal length of
             // its vector (a normalisation): the length is 0 only where every
             // component is (no underflow), and then the product is 0.
@@ -2491,3 +2505,8 @@ thread_local! {
 fn reads_data(code: u64) -> bool {
     matches!(code, 59 | 60..=66 | 68 | 73 | 74 | 116 | 139)
 }
+
+/// The exponent bits of a 32-bit float and of the halves a 32-bit word or a
+/// 16-bit value holds: a mask that sets or flips any of them may make an
+/// infinity or no number ([`Module::nonfinite`]).
+const EXPONENTS: u64 = 0x7F80_7C00;

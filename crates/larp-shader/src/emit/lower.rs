@@ -2359,7 +2359,8 @@ pub(super) enum LegacyMul {
     Plain,
     /// `data`: the exact form, and the clean-up drops the test of each factor it proves
     /// cannot be an infinity or NaN (`Module::legacy_product`), taking what the program
-    /// reads from memory to be finite. Not exact for non-finite data.
+    /// reads from memory to be finite. Not exact for non-finite data, and a zero product
+    /// may be -0 where the console's is +0.
     Data,
 }
 

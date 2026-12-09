@@ -804,6 +804,35 @@ mod gpu {
         }
     }
 
+    /// An infinity the program makes and keeps through a half (`1 / 0` narrowed with
+    /// `v_cvt_f16_f32`, widened with `v_cvt_f32_f16`; larp builds the half's bits with
+    /// integer arithmetic) is not taken to be finite: `data` keeps that product's test,
+    /// so 0 times it is 0 on the device, as the console gives.
+    #[test]
+    fn legacy_products_of_an_infinity_through_a_half_keep_their_test() {
+        use lower::LegacyMul;
+        let body = [
+            vop1(0x2A, 5, vgpr(1)),    // v_rcp_f32 v5, v1
+            vop1(0x0A, 6, vgpr(5)),    // v_cvt_f16_f32 v6, v5
+            vop1(0x0B, 7, vgpr(6)),    // v_cvt_f32_f16 v7, v6
+            vop2(0x07, 0, vgpr(2), 7), // v_mul_legacy_f32 v0, v2, v7
+        ];
+        let was = lower::TEST_LEGACY_MUL.replace(Some(LegacyMul::Data));
+        super::super::bitcode::opt::LEGACY_DROPPED.set(0);
+        let shader = build_valu_cs(&body);
+        let dropped = super::super::bitcode::opt::LEGACY_DROPPED.get();
+        lower::TEST_LEGACY_MUL.set(was);
+        assert_eq!(dropped, 0, "the half's infinity is not finite");
+        // (v1, v2, the console's v0): half(1 / 0) is an infinity; 0 times it is 0.
+        let cases: [(f32, f32, f32); 3] = [(0.0, 0.0, 0.0), (0.0, 2.0, f32::INFINITY), (2.0, 3.0, 1.5)];
+        let inputs: Vec<[u32; 4]> = cases.iter().map(|&(a, b, _)| [a.to_bits(), b.to_bits(), 0, 0]).collect();
+        run_cases(&shader, &inputs, |backend, [a, b, ..], got| {
+            let (a, b) = (f32::from_bits(a), f32::from_bits(b));
+            let want = cases.iter().find(|c| c.0.to_bits() == a.to_bits() && c.1.to_bits() == b.to_bits()).map(|c| c.2).unwrap();
+            assert_eq!(f32::from_bits(got), want, "{backend}: {b} x half(1/{a})");
+        });
+    }
+
     /// A title truncates `x * (2^n - 1)` back to the code it stored (a
     /// material index read from a vertex colour's alpha, as
     /// `v_mul_legacy_f32` by 255.0 then `v_cvt_u32_f32`): every code comes
