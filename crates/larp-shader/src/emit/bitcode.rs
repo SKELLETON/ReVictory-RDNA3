@@ -296,6 +296,14 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// Selects of legacy products (`select(a == 0 || b == 0, 0, a * b)`,
+    /// `LARP_LEGACY_MUL=data`) whose tests the clean-up may drop
+    /// (`Module::legacy_product`).
+    pub(crate) legacy: std::collections::HashSet<u32>,
+    /// With `legacy`: what the program reads is taken to be finite.
+    pub(crate) finite_reads: bool,
+    /// `Module::nonfinite`, made once per round of the clean-up.
+    nonfinite_cache: Option<Vec<bool>>,
 }
 
 impl Module {

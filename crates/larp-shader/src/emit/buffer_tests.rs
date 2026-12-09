@@ -724,6 +724,117 @@ mod gpu {
         }
     }
 
+    /// GFX10 VOP2 `op vdst, src0, vsrc1` (`src0` as [`vop1`] takes it).
+    const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// `(1 / v1) ×legacy v2 + v1 ×legacy v2` into `v0`: a reciprocal the program
+    /// computes times a value it reads, and two values it reads.
+    fn legacy_pair_body() -> Vec<u32> {
+        vec![
+            vop1(0x2A, 5, vgpr(1)),       // v_rcp_f32 v5, v1
+            vop2(0x07, 6, vgpr(5), 2),    // v_mul_legacy_f32 v6, v5, v2
+            vop2(0x07, 7, vgpr(1), 2),    // v_mul_legacy_f32 v7, v1, v2
+            vop2(0x03, 0, vgpr(6), 7),    // v_add_f32 v0, v6, v7
+        ]
+    }
+
+    fn legacy_pair_with(form: Option<lower::LegacyMul>) -> (HostShader, u32) {
+        let was = lower::TEST_LEGACY_MUL.replace(form);
+        super::super::bitcode::opt::LEGACY_DROPPED.set(0);
+        let shader = build_valu_cs(&legacy_pair_body());
+        let dropped = super::super::bitcode::opt::LEGACY_DROPPED.get();
+        lower::TEST_LEGACY_MUL.set(was);
+        (shader, dropped)
+    }
+
+    /// `LARP_LEGACY_MUL`: unset and unknown values are `data`; `exact` and `plain` as named.
+    #[test]
+    fn legacy_mul_switch_reads_its_values() {
+        use lower::{LegacyMul, legacy_mul_for};
+        assert_eq!(legacy_mul_for(None), LegacyMul::Data);
+        assert_eq!(legacy_mul_for(Some("")), LegacyMul::Data);
+        assert_eq!(legacy_mul_for(Some("or")), LegacyMul::Data);
+        assert_eq!(legacy_mul_for(Some(" exact ")), LegacyMul::Exact);
+        assert_eq!(legacy_mul_for(Some(" data ")), LegacyMul::Data);
+        assert_eq!(legacy_mul_for(Some("plain")), LegacyMul::Plain);
+    }
+
+    /// The zero tests each form keeps: unset is the `data` form, byte for byte;
+    /// `exact` drops no test; `data` drops the tests of the product of
+    /// two values read (both taken to be finite) and keeps the reciprocal's product
+    /// tested; `plain` writes no test, so its program differs from both.
+    #[test]
+    fn legacy_products_keep_the_tests_each_form_asks() {
+        use lower::LegacyMul;
+        let (unset, unset_dropped) = legacy_pair_with(None);
+        let (exact, exact_dropped) = legacy_pair_with(Some(LegacyMul::Exact));
+        let (data, data_dropped) = legacy_pair_with(Some(LegacyMul::Data));
+        let (plain, plain_dropped) = legacy_pair_with(Some(LegacyMul::Plain));
+        assert_eq!(unset.dxil, data.dxil, "unset is the data form");
+        assert_eq!(unset_dropped, data_dropped);
+        assert_eq!((exact_dropped, plain_dropped), (0, 0));
+        assert_eq!(data_dropped, 1, "data drops the product of two values read");
+        assert_ne!(data.dxil, exact.dxil);
+        assert_ne!(plain.dxil, exact.dxil);
+        assert!(plain.dxil.len() < data.dxil.len() && data.dxil.len() < exact.dxil.len(),
+            "plain {} < data {} < exact {} bytes", plain.dxil.len(), data.dxil.len(), exact.dxil.len());
+    }
+
+    /// On the device, `exact` and `data` both give 0 for 0 times the infinity `1 / 0`
+    /// (the reciprocal's product keeps its test under `data`), as the console does.
+    #[test]
+    fn legacy_products_of_a_reciprocal_stay_exact_on_the_device() {
+        use lower::LegacyMul;
+        let legacy = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+        let inputs: Vec<[u32; 4]> = [(0.0f32, 0.0f32), (0.0, 2.0), (2.0, 0.0), (4.0, 3.0), (-0.0, 0.0), (0.5, -1.0), (0.0, -0.0)]
+            .iter()
+            .map(|&(a, b)| [a.to_bits(), b.to_bits(), 0, 0])
+            .collect();
+        for form in [LegacyMul::Exact, LegacyMul::Data] {
+            let (shader, _) = legacy_pair_with(Some(form));
+            run_cases(&shader, &inputs, |backend, [a, b, ..], got| {
+                let (a, b) = (f32::from_bits(a), f32::from_bits(b));
+                let want = legacy(1.0 / a, b) + legacy(a, b);
+                let got = f32::from_bits(got);
+                assert!(
+                    got.to_bits() == want.to_bits() || (got == want && got == 0.0),
+                    "{backend} {form:?}: (1/{a}) x {b} + {a} x {b} = {got}, want {want}"
+                );
+            });
+        }
+    }
+
+    /// An infinity the program makes and keeps through a half (`1 / 0` narrowed with
+    /// `v_cvt_f16_f32`, widened with `v_cvt_f32_f16`; larp builds the half's bits with
+    /// integer arithmetic) is not taken to be finite: `data` keeps that product's test,
+    /// so 0 times it is 0 on the device, as the console gives.
+    #[test]
+    fn legacy_products_of_an_infinity_through_a_half_keep_their_test() {
+        use lower::LegacyMul;
+        let body = [
+            vop1(0x2A, 5, vgpr(1)),    // v_rcp_f32 v5, v1
+            vop1(0x0A, 6, vgpr(5)),    // v_cvt_f16_f32 v6, v5
+            vop1(0x0B, 7, vgpr(6)),    // v_cvt_f32_f16 v7, v6
+            vop2(0x07, 0, vgpr(2), 7), // v_mul_legacy_f32 v0, v2, v7
+        ];
+        let was = lower::TEST_LEGACY_MUL.replace(Some(LegacyMul::Data));
+        super::super::bitcode::opt::LEGACY_DROPPED.set(0);
+        let shader = build_valu_cs(&body);
+        let dropped = super::super::bitcode::opt::LEGACY_DROPPED.get();
+        lower::TEST_LEGACY_MUL.set(was);
+        assert_eq!(dropped, 0, "the half's infinity is not finite");
+        // (v1, v2, the console's v0): half(1 / 0) is an infinity; 0 times it is 0.
+        let cases: [(f32, f32, f32); 3] = [(0.0, 0.0, 0.0), (0.0, 2.0, f32::INFINITY), (2.0, 3.0, 1.5)];
+        let inputs: Vec<[u32; 4]> = cases.iter().map(|&(a, b, _)| [a.to_bits(), b.to_bits(), 0, 0]).collect();
+        run_cases(&shader, &inputs, |backend, [a, b, ..], got| {
+            let (a, b) = (f32::from_bits(a), f32::from_bits(b));
+            let want = cases.iter().find(|c| c.0.to_bits() == a.to_bits() && c.1.to_bits() == b.to_bits()).map(|c| c.2).unwrap();
+            assert_eq!(f32::from_bits(got), want, "{backend}: {b} x half(1/{a})");
+        });
+    }
+
     /// A title truncates `x * (2^n - 1)` back to the code it stored (a
     /// material index read from a vertex colour's alpha, as
     /// `v_mul_legacy_f32` by 255.0 then `v_cvt_u32_f32`): every code comes
@@ -812,10 +923,16 @@ mod gpu {
             }
         }
 
+        /// `bits` set, and legacy products in the exact form: these tests compare the host
+        /// float forms with the console's results, which `LARP_LEGACY_MUL=data` (the
+        /// default) does not keep for a zero times an infinity or a -0.
         fn with_float_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
             let prev = crate::emit::lower::set_test_host_float_bits(Some(bits));
             let _guard = ResetFloatBits(prev);
-            f()
+            let was = lower::TEST_LEGACY_MUL.replace(Some(lower::LegacyMul::Exact));
+            let r = f();
+            lower::TEST_LEGACY_MUL.set(was);
+            r
         }
 
         const fn vop2(op: u32, vdst: u8, vsrc1: u8, src0: u16) -> u32 {

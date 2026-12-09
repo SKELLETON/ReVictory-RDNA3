@@ -17453,13 +17453,16 @@ impl Host {
                 })
                 .flatten();
             let overlay_shown = crate::overlay::shown();
-            let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
+            // ReVictory's F1 drawer draws from and back to COPY_DEST, as larp's
+            // overlay does: either one open moves `back` there first.
+            let drawer_shown = crate::rv::panel::shown();
+            let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown || drawer_shown);
             if let Some((before, after)) = to_overlay {
                 debug_assert_eq!(before, state);
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             // ReVictory's F1 drawer, if open (`crate::rv`).
-            if crate::rv::panel::shown()
+            if drawer_shown
                 && let Some(kept) =
                     crate::rv::panel::draw(self, list, &back, (width, height), format, D3D12_RESOURCE_STATE_COPY_DEST, false)
             {
