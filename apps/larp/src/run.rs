@@ -211,6 +211,7 @@ pub fn run(
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
+            crate::hooks::ui_root(&hash, image.base(), series_s, res);
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
         }
     } else if matches!(console, Console::SeriesS) {
