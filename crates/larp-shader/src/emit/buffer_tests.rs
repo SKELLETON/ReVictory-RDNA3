@@ -724,6 +724,86 @@ mod gpu {
         }
     }
 
+    /// GFX10 VOP2 `op vdst, src0, vsrc1` (`src0` as [`vop1`] takes it).
+    const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// `(1 / v1) ×legacy v2 + v1 ×legacy v2` into `v0`: a reciprocal the program
+    /// computes times a value it reads, and two values it reads.
+    fn legacy_pair_body() -> Vec<u32> {
+        vec![
+            vop1(0x2A, 5, vgpr(1)),       // v_rcp_f32 v5, v1
+            vop2(0x07, 6, vgpr(5), 2),    // v_mul_legacy_f32 v6, v5, v2
+            vop2(0x07, 7, vgpr(1), 2),    // v_mul_legacy_f32 v7, v1, v2
+            vop2(0x03, 0, vgpr(6), 7),    // v_add_f32 v0, v6, v7
+        ]
+    }
+
+    fn legacy_pair_with(form: Option<lower::LegacyMul>) -> (HostShader, u32) {
+        let was = lower::TEST_LEGACY_MUL.replace(form);
+        super::super::bitcode::opt::LEGACY_DROPPED.set(0);
+        let shader = build_valu_cs(&legacy_pair_body());
+        let dropped = super::super::bitcode::opt::LEGACY_DROPPED.get();
+        lower::TEST_LEGACY_MUL.set(was);
+        (shader, dropped)
+    }
+
+    /// `LARP_LEGACY_MUL`: unset and unknown values are exact; `plain` and `data` as named.
+    #[test]
+    fn legacy_mul_switch_reads_its_values() {
+        use lower::{LegacyMul, legacy_mul_for};
+        assert_eq!(legacy_mul_for(None), LegacyMul::Exact);
+        assert_eq!(legacy_mul_for(Some("")), LegacyMul::Exact);
+        assert_eq!(legacy_mul_for(Some("or")), LegacyMul::Exact);
+        assert_eq!(legacy_mul_for(Some(" data ")), LegacyMul::Data);
+        assert_eq!(legacy_mul_for(Some("plain")), LegacyMul::Plain);
+    }
+
+    /// The zero tests each form keeps: unset is the exact form, byte for byte what
+    /// `Exact` writes, with no test dropped; `data` drops the tests of the product of
+    /// two values read (both taken to be finite) and keeps the reciprocal's product
+    /// tested; `plain` writes no test, so its program differs from both.
+    #[test]
+    fn legacy_products_keep_the_tests_each_form_asks() {
+        use lower::LegacyMul;
+        let (unset, unset_dropped) = legacy_pair_with(None);
+        let (exact, exact_dropped) = legacy_pair_with(Some(LegacyMul::Exact));
+        let (data, data_dropped) = legacy_pair_with(Some(LegacyMul::Data));
+        let (plain, plain_dropped) = legacy_pair_with(Some(LegacyMul::Plain));
+        assert_eq!(unset.dxil, exact.dxil, "unset is the exact form");
+        assert_eq!((unset_dropped, exact_dropped, plain_dropped), (0, 0, 0));
+        assert_eq!(data_dropped, 1, "data drops the product of two values read");
+        assert_ne!(data.dxil, exact.dxil);
+        assert_ne!(plain.dxil, exact.dxil);
+        assert!(plain.dxil.len() < data.dxil.len() && data.dxil.len() < exact.dxil.len(),
+            "plain {} < data {} < exact {} bytes", plain.dxil.len(), data.dxil.len(), exact.dxil.len());
+    }
+
+    /// On the device, `exact` and `data` both give 0 for 0 times the infinity `1 / 0`
+    /// (the reciprocal's product keeps its test under `data`), as the console does.
+    #[test]
+    fn legacy_products_of_a_reciprocal_stay_exact_on_the_device() {
+        use lower::LegacyMul;
+        let legacy = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+        let inputs: Vec<[u32; 4]> = [(0.0f32, 0.0f32), (0.0, 2.0), (2.0, 0.0), (4.0, 3.0), (-0.0, 0.0), (0.5, -1.0), (0.0, -0.0)]
+            .iter()
+            .map(|&(a, b)| [a.to_bits(), b.to_bits(), 0, 0])
+            .collect();
+        for form in [LegacyMul::Exact, LegacyMul::Data] {
+            let (shader, _) = legacy_pair_with(Some(form));
+            run_cases(&shader, &inputs, |backend, [a, b, ..], got| {
+                let (a, b) = (f32::from_bits(a), f32::from_bits(b));
+                let want = legacy(1.0 / a, b) + legacy(a, b);
+                let got = f32::from_bits(got);
+                assert!(
+                    got.to_bits() == want.to_bits() || (got == want && got == 0.0),
+                    "{backend} {form:?}: (1/{a}) x {b} + {a} x {b} = {got}, want {want}"
+                );
+            });
+        }
+    }
+
     /// A title truncates `x * (2^n - 1)` back to the code it stored (a
     /// material index read from a vertex colour's alpha, as
     /// `v_mul_legacy_f32` by 255.0 then `v_cvt_u32_f32`): every code comes

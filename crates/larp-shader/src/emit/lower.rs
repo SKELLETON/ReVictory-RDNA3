@@ -2348,6 +2348,45 @@ pub(super) fn heap_first_lane_for(
     }
 }
 
+/// How `v_mul_legacy_f32` and its kin (`v_mac_legacy_f32`, `v_mad_legacy_f32`) are
+/// written (`LARP_LEGACY_MUL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LegacyMul {
+    /// Unset or unknown: `0 × anything = 0`, as the console computes it.
+    Exact,
+    /// `plain`: the host's product. Wrong (a zero times an infinity or NaN gives NaN);
+    /// only for measuring what the zero tests cost.
+    Plain,
+    /// `data`: the exact form, and the clean-up drops the test of each factor it proves
+    /// cannot be an infinity or NaN (`Module::legacy_product`), taking what the program
+    /// reads from memory to be finite. Not exact for non-finite data.
+    Data,
+}
+
+/// The form `LARP_LEGACY_MUL` asks for: `plain`, `data`, else exact.
+pub(super) fn legacy_mul_form() -> LegacyMul {
+    #[cfg(test)]
+    if let Some(form) = TEST_LEGACY_MUL.get() {
+        return form;
+    }
+    static FORM: std::sync::OnceLock<LegacyMul> = std::sync::OnceLock::new();
+    *FORM.get_or_init(|| legacy_mul_for(std::env::var("LARP_LEGACY_MUL").ok().as_deref()))
+}
+
+pub(super) fn legacy_mul_for(value: Option<&str>) -> LegacyMul {
+    match value.map(str::trim) {
+        Some("plain") => LegacyMul::Plain,
+        Some("data") => LegacyMul::Data,
+        _ => LegacyMul::Exact,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`legacy_mul_form`] as given, whatever the environment says.
+    pub(super) static TEST_LEGACY_MUL: std::cell::Cell<Option<LegacyMul>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
@@ -5442,17 +5481,31 @@ impl<'a> Lower<'a> {
     /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
+    ///
+    /// `LARP_LEGACY_MUL` ([`legacy_mul_form`]): `plain` writes the host's product,
+    /// `data` marks the select for the clean-up (`Module::legacy`).
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
+        }
+        let form = legacy_mul_form();
+        if form == LegacyMul::Plain {
+            return self.s.m.bin(c, Bin::Mul, a, b);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, z, zero, m)
+        let r = self.s.m.select(c, z, zero, m);
+        if form == LegacyMul::Data {
+            self.s.m.finite_reads = true;
+            if let V::Inst(i) = r {
+                self.s.m.legacy.insert(i);
+            }
+        }
+        r
     }
 
     // ---- lane booleans ----
